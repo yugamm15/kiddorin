@@ -694,6 +694,16 @@ const Reports = () => {
   };
 
   // 2. Sale Report (Pure POS Sales only)
+  const getSaleModeLabel = (bill) => {
+    const { isStoreCreditOnly, creditAmt } = resolveBillPaymentBreakdown(bill);
+    const mode = bill.payment_method || 'Cash';
+    if (isStoreCreditOnly) return '💳 Store Credit (Non-Cash)';
+    if (creditAmt > 0 && !mode.toLowerCase().includes('credit note')) {
+      return `${mode} + 💳 Credit Note (₹${creditAmt})`;
+    }
+    return mode;
+  };
+
   // Amounts cover only the part paid by cash or UPI. A credit note is money already counted in the
   // earlier sale that was returned, so that part is left out and reported as creditShare.
   const getFilteredSalesItems = () => {
@@ -704,7 +714,7 @@ const Reports = () => {
 
       const itemValues = (bill.bill_items || []).map(bi => Number(bi.price_at_sale || 0) * Number(bi.quantity || 1));
       const discountShares = allocateDiscount(itemValues, resolveBillDiscount(bill));
-      const { isStoreCreditOnly, creditAmt } = resolveBillPaymentBreakdown(bill);
+      const { creditAmt } = resolveBillPaymentBreakdown(bill);
       const netValues = itemValues.map((v, i) => round2(v - discountShares[i]));
       const creditShares = allocateDiscount(netValues, Math.min(creditAmt, getBillNetSale(bill)));
 
@@ -721,12 +731,7 @@ const Reports = () => {
         const itemDiscountShare = round2(itemGross - salePrice);
         const profit = round2(salePrice - cost);
 
-        let displayMode = bill.payment_method || 'Cash';
-        if (isStoreCreditOnly) {
-          displayMode = '💳 Store Credit (Non-Cash)';
-        } else if (creditAmt > 0 && !displayMode.toLowerCase().includes('credit note')) {
-          displayMode = `${displayMode} + 💳 Credit Note (₹${creditAmt})`;
-        }
+        const displayMode = getSaleModeLabel(bill);
 
         if (matchSearch([prod.design_number, prod.size, prod.category, dealerName, bill.customer_name, bill.customer_phone, displayMode])) {
           itemsList.push({
@@ -757,6 +762,33 @@ const Reports = () => {
   };
 
   // 3. Exchange & Return Report (Customer-Wise)
+  // Units returned and units given as replacements, on the same basis as the Product-wise Report.
+  // Searching uses the same fields as the sales list, with the original bill's payment mode.
+  const getFilteredExchangedUnits = () => {
+    let returned = 0;
+    let replaced = 0;
+    exchangeSettlements.forEach(({ first, rows }) => {
+      if (!filterByBranchAndDate(first.created_at, first.branch_id)) return;
+      rows.forEach(({ ex, origBill }) => {
+        const matches = (joined, productId) => {
+          const prod = joined || productLookupMap[productId] || {};
+          return matchSearch([
+            prod.design_number, prod.size, prod.category,
+            getDealerName(prod.dealer_id, prod.design_number, 'Direct', prod.id, prod.dealer_name),
+            origBill?.customer_name || ex.customer_name,
+            origBill?.customer_phone || ex.customer_phone,
+            origBill ? getSaleModeLabel(origBill) : ex.payment_method
+          ]);
+        };
+        const returnedQty = Number(ex.returned_qty || 0);
+        const replacedQty = Number(ex.exchanged_qty || 0);
+        if (returnedQty > 0 && matches(ex.returned_product, ex.returned_product_id)) returned += returnedQty;
+        if (replacedQty > 0 && matches(ex.exchanged_product, ex.exchanged_product_id)) replaced += replacedQty;
+      });
+    });
+    return { returned, replaced };
+  };
+
   const getFilteredExchangeReport = () => {
     const customerMap = {};
 
@@ -1330,6 +1362,8 @@ const Reports = () => {
 
     if (currentReport === 'sales') {
       const data = getFilteredSalesItems();
+      const billedUnits = data.reduce((s, i) => s + i.qty, 0);
+      const { returned: returnedUnits, replaced: replacedUnits } = getFilteredExchangedUnits();
       const totalGross = round2(data.reduce((s, i) => s + i.grossPrice, 0));
       const totalDiscount = round2(data.reduce((s, i) => s + i.discountShare, 0));
       const totalRev = round2(data.reduce((s, i) => s + i.salePrice, 0));
@@ -1359,7 +1393,13 @@ const Reports = () => {
       return (
         <div>
           <div className="stat-grid" style={{ marginBottom: '16px' }}>
-            <div className="stat-card"><div className="label">Total Items Sold</div><div className="value">{data.reduce((s, i) => s + i.qty, 0)} Units</div></div>
+            <div className="stat-card"><div className="label">Total Items Sold</div><div className="value">{billedUnits - returnedUnits + replacedUnits} Units</div>
+              {(returnedUnits > 0 || replacedUnits > 0) && (
+                <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                  {billedUnits} billed − {returnedUnits} returned + {replacedUnits} given in exchange
+                </div>
+              )}
+            </div>
             <div className="stat-card"><div className="label">Gross Sale Value</div><div className="value">₹{totalGross.toLocaleString('en-IN')}</div></div>
             <div className="stat-card"><div className="label">Total Discount Given</div><div className="value" style={{ color: 'var(--danger)' }}>- ₹{totalDiscount.toLocaleString('en-IN')}</div></div>
             <div className="stat-card"><div className="label">Net Sales Revenue</div><div className="value">₹{totalRev.toLocaleString('en-IN')}</div></div>
