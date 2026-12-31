@@ -540,7 +540,7 @@ const Reports = () => {
       });
     } else if (currentReport === 'sales') {
       sheetName = 'Sales Report';
-      headers = ["Type", "Date of Buy", "Date of Sale", "Dealer Name", "Design Number", "Size", "Customer Name", "Contact", "Quantity", "Cost Price (₹)", "Gross Price (₹)", "Discount (₹)", "Sale Price (₹)", "Net Profit (₹)", "Payment Mode"];
+      headers = ["Type", "Date of Buy", "Date of Sale", "Dealer Name", "Design Number", "Size", "Customer Name", "Contact", "Quantity", "Cost Price (₹)", "Gross Price (₹)", "Discount (₹)", "Sale Price - Cash/UPI (₹)", "Net Profit (₹)", "Paid by Credit Note (₹)", "Payment Mode"];
       getFilteredSalesItems().forEach(item => {
         dataRows.push([
           item.type || 'Sale',
@@ -557,6 +557,7 @@ const Reports = () => {
           item.discountShare,
           item.salePrice,
           isPriceUnlocked ? item.profit : '*** HIDDEN ***',
+          item.creditShare,
           item.paymentMethod
         ]);
       });
@@ -693,6 +694,8 @@ const Reports = () => {
   };
 
   // 2. Sale Report (Pure POS Sales only)
+  // Amounts cover only the part paid by cash or UPI. A credit note is money already counted in the
+  // earlier sale that was returned, so that part is left out and reported as creditShare.
   const getFilteredSalesItems = () => {
     const itemsList = [];
 
@@ -702,17 +705,21 @@ const Reports = () => {
       const itemValues = (bill.bill_items || []).map(bi => Number(bi.price_at_sale || 0) * Number(bi.quantity || 1));
       const discountShares = allocateDiscount(itemValues, resolveBillDiscount(bill));
       const { isStoreCreditOnly, creditAmt } = resolveBillPaymentBreakdown(bill);
+      const netValues = itemValues.map((v, i) => round2(v - discountShares[i]));
+      const creditShares = allocateDiscount(netValues, Math.min(creditAmt, getBillNetSale(bill)));
 
       (bill.bill_items || []).forEach((bi, idx) => {
         const prod = bi.products || {};
         const dealerName = getDealerName(prod.dealer_id, prod.design_number, 'Direct', prod.id, prod.dealer_name);
         const buyDate = prod.created_at ? new Date(prod.created_at).toLocaleDateString('en-IN') : '-';
         const saleDate = bill.created_at ? new Date(bill.created_at).toLocaleDateString('en-IN') : '-';
-        const cost = getCostOn(bi.product_id, getLocalDateStr(bill.created_at), prod) * Number(bi.quantity || 1);
-        const itemGross = itemValues[idx];
-        const itemDiscountShare = discountShares[idx];
-        const salePrice = round2(itemGross - itemDiscountShare);
-        const profit = salePrice - cost;
+        const creditShare = creditShares[idx];
+        const paidRatio = creditShare > 0 ? (netValues[idx] - creditShare) / netValues[idx] : 1;
+        const cost = round2(getCostOn(bi.product_id, getLocalDateStr(bill.created_at), prod) * Number(bi.quantity || 1) * paidRatio);
+        const itemGross = round2(itemValues[idx] * paidRatio);
+        const salePrice = round2(netValues[idx] - creditShare);
+        const itemDiscountShare = round2(itemGross - salePrice);
+        const profit = round2(salePrice - cost);
 
         let displayMode = bill.payment_method || 'Cash';
         if (isStoreCreditOnly) {
@@ -738,6 +745,7 @@ const Reports = () => {
             discountShare: itemDiscountShare,
             salePrice,
             profit,
+            creditShare,
             paymentMethod: displayMode,
             bill: bill
           });
@@ -1322,10 +1330,10 @@ const Reports = () => {
 
     if (currentReport === 'sales') {
       const data = getFilteredSalesItems();
-      const totalGross = data.reduce((s, i) => s + i.grossPrice, 0);
-      const totalDiscount = data.reduce((s, i) => s + i.discountShare, 0);
-      const totalRev = data.reduce((s, i) => s + i.salePrice, 0);
-      const totalProfit = data.reduce((s, i) => s + i.profit, 0);
+      const totalGross = round2(data.reduce((s, i) => s + i.grossPrice, 0));
+      const totalDiscount = round2(data.reduce((s, i) => s + i.discountShare, 0));
+      const totalRev = round2(data.reduce((s, i) => s + i.salePrice, 0));
+      const totalProfit = round2(data.reduce((s, i) => s + i.profit, 0));
 
       let totalSalesCash = 0;
       let totalSalesUpi = 0;
@@ -1333,7 +1341,7 @@ const Reports = () => {
       // A search can match only some items of a bill, so count that share of the bill's payment
       const matchedByBill = new Map();
       data.forEach(item => {
-        matchedByBill.set(item.bill, (matchedByBill.get(item.bill) || 0) + item.salePrice);
+        matchedByBill.set(item.bill, (matchedByBill.get(item.bill) || 0) + item.salePrice + item.creditShare);
       });
       matchedByBill.forEach((matchedValue, bill) => {
         const billValue = getBillNetSale(bill);
@@ -1357,6 +1365,11 @@ const Reports = () => {
             <div className="stat-card"><div className="label">Net Sales Revenue</div><div className="value">₹{totalRev.toLocaleString('en-IN')}</div></div>
             <div className="stat-card"><div className="label">Total Net Profit</div><div className="value" style={{ color: 'var(--success)' }}><MaskedPrice value={totalProfit} /></div></div>
           </div>
+          {totalSalesCredit > 0 && (
+            <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginBottom: '16px' }}>
+              Sale value, discount, revenue and profit count only the part paid by cash or UPI. ₹{totalSalesCredit.toLocaleString('en-IN')} paid by credit note is not included.
+            </div>
+          )}
 
           {/* Real Money & Drawer Cash Reconciliation Banner */}
           <div style={{
@@ -1422,7 +1435,7 @@ const Reports = () => {
               <div style={{ background: '#F8FAFC', padding: '12px 14px', borderRadius: '8px', border: '1px solid #E2E8F0' }}>
                 <div style={{ fontSize: '11px', fontWeight: 600, color: '#475569', textTransform: 'uppercase' }}>📊 Total Sales Settled</div>
                 <div style={{ fontSize: '18px', fontWeight: 800, color: '#0F172A', marginTop: '2px' }}>
-                  ₹{totalRev.toLocaleString('en-IN')}
+                  ₹{round2(totalLiquidSales + totalSalesCredit).toLocaleString('en-IN')}
                 </div>
                 <div style={{ fontSize: '10px', color: '#64748B' }}>Cash + UPI + Store Credit combined</div>
               </div>
@@ -1430,7 +1443,7 @@ const Reports = () => {
           </div>
           <div className="table-wrap">
             <table>
-              <thead><tr><th>Type</th><th>Buy Date</th><th>Sale Date</th><th>Dealer Name</th><th>Customer</th><th>Contact</th><th>Design Number</th><th>Size</th><th>Qty</th><th>Cost</th><th>Gross Price</th><th>Discount</th><th>Sale Price</th><th>Profit</th><th>Mode</th><th className="no-print">Action</th></tr></thead>
+              <thead><tr><th>Type</th><th>Buy Date</th><th>Sale Date</th><th>Dealer Name</th><th>Customer</th><th>Contact</th><th>Design Number</th><th>Size</th><th>Qty</th><th>Cost</th><th>Gross Price</th><th>Discount</th><th>Sale Price</th><th>Profit</th><th>Credit Note</th><th>Mode</th><th className="no-print">Action</th></tr></thead>
               <tbody>
                 {data.map((item, idx) => {
                   const isRet = item.type === 'Return';
@@ -1469,6 +1482,9 @@ const Reports = () => {
                       <td style={{ color: item.profit >= 0 ? 'var(--success)' : 'var(--danger)', fontWeight: 700 }}>
                         <MaskedPrice value={item.profit} formatter={fmt} prefix="" />
                       </td>
+                      <td style={{ color: item.creditShare > 0 ? '#D97706' : 'var(--text-muted)', fontWeight: 600 }}>
+                        {item.creditShare > 0 ? fmt(item.creditShare) : '—'}
+                      </td>
                       <td><span className="badge badge-secondary">{item.paymentMethod}</span></td>
                       <td className="no-print">
                         {item.bill && (
@@ -1485,7 +1501,7 @@ const Reports = () => {
                     </tr>
                   );
                 })}
-                {data.length === 0 && <tr><td colSpan="16" style={{ textAlign: 'center', padding: '20px' }}>No sales records match filter</td></tr>}
+                {data.length === 0 && <tr><td colSpan="17" style={{ textAlign: 'center', padding: '20px' }}>No sales records match filter</td></tr>}
               </tbody>
             </table>
           </div>
