@@ -950,6 +950,40 @@ class SupabaseDB {
     return exRecord;
   }
 
+  // Past customers of this branch whose phone number contains the typed digits.
+  // There is no customers table, so they come from earlier bills and store credit.
+  async searchCustomersByPhone(text, branch_id) {
+    const digits = String(text || '').replace(/\D/g, '');
+    if (digits.length < 3 || !branch_id) return [];
+    const find = (table, columns, dateColumn) => {
+      let q = supabase.from(table).select(columns).eq('branch_id', branch_id).ilike('customer_phone', `%${digits}%`);
+      if (dateColumn) q = q.order(dateColumn, { ascending: false });
+      return q.limit(200);
+    };
+    const [billRes, creditRes] = await Promise.all([
+      find('bills', 'customer_name, customer_phone, created_at', 'created_at'),
+      find('customer_credits', 'customer_name, customer_phone, balance')
+    ]);
+    if (billRes.error) throw billRes.error;
+    if (creditRes.error) throw creditRes.error;
+
+    // Credit rows go first so the number the credit is saved under is the one that gets filled in.
+    // Numbers are compared on their last 10 digits, so +91 does not list a customer twice.
+    const customers = new Map();
+    [...(creditRes.data || []), ...(billRes.data || [])].forEach(row => {
+      const phone = String(row.customer_phone || '').trim();
+      const key = phone.replace(/\D/g, '').slice(-10);
+      if (!key) return;
+      if (!customers.has(key)) customers.set(key, { phone, name: '', credit: 0 });
+      const customer = customers.get(key);
+      customer.credit += Number(row.balance || 0);
+      const name = String(row.customer_name || '').trim();
+      if (!customer.name && name && !/^walk-?in/i.test(name)) customer.name = name;
+    });
+    const startsWith = c => (c.phone.replace(/\D/g, '').slice(-10).startsWith(digits) ? 0 : 1);
+    return [...customers.values()].sort((a, b) => startsWith(a) - startsWith(b)).slice(0, 8);
+  }
+
   async getCustomerCredit(phone, branch_id) {
     if (!phone) return 0;
     const { data } = await supabase
