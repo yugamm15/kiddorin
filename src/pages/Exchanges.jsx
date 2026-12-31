@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { db } from '../services/db';
+import { buildExchangeSettlements, resolveBillPaymentBreakdown, resolveBillDiscount, getReturnUnitPrice } from '../utils/reportCalculations';
 import toast from 'react-hot-toast';
 
 const Exchanges = () => {
@@ -32,7 +33,9 @@ const Exchanges = () => {
   const [viewingReturnHistory, setViewingReturnHistory] = useState(null);
   const [viewingBillPreview, setViewingBillPreview] = useState(null);
   const [deleteBillItem, setDeleteBillItem] = useState(null);
+  const [deletingBill, setDeletingBill] = useState(false);
   const [deleteReturnItem, setDeleteReturnItem] = useState(null);
+  const [deletingReturn, setDeletingReturn] = useState(false);
 
   // Edit Bill State (Owner can edit customer details, phone, payment cash flow, date; products remain locked)
   const [editingBill, setEditingBill] = useState(null);
@@ -71,11 +74,6 @@ const Exchanges = () => {
     const returnable = [];
 
     // 1. Original Bill Items
-    const billSubtotal = (bill.bill_items || []).reduce((sum, bi) => sum + Number(bi.price_at_sale || 0) * Number(bi.quantity || 1), 0);
-    const billTotalPaid = Number(bill.total_amount || 0);
-    const hasBillDiscount = billSubtotal > 0 && billTotalPaid < billSubtotal;
-    const discountRatio = hasBillDiscount ? (billSubtotal - billTotalPaid) / billSubtotal : 0;
-
     (bill.bill_items || []).forEach(bi => {
       const prod = bi.products || {};
       const returnedQty = billRets
@@ -86,8 +84,8 @@ const Exchanges = () => {
 
       if (remainingQty > 0) {
         const itemTagPrice = Number(bi.price_at_sale || prod.selling_price || 0);
-        // The net actual money collected for this item after discount
-        const effectivePaidPrice = hasBillDiscount ? Math.round(itemTagPrice * (1 - discountRatio)) : itemTagPrice;
+        // What the customer paid for this item after discount, in cash, UPI or store credit
+        const effectivePaidPrice = getReturnUnitPrice(bill, itemTagPrice);
 
         returnable.push({
           id: `orig_${bi.id}`,
@@ -96,7 +94,7 @@ const Exchanges = () => {
           products: prod,
           price: effectivePaidPrice,
           original_tag_price: itemTagPrice,
-          discount_per_unit: hasBillDiscount ? (itemTagPrice - effectivePaidPrice) : 0,
+          discount_per_unit: itemTagPrice - effectivePaidPrice,
           original_qty: originalQty,
           returned_qty: returnedQty,
           available_qty: remainingQty,
@@ -190,9 +188,16 @@ const Exchanges = () => {
     setDiscountType('amount');
   };
 
+  // The whole return/exchange a saved row belongs to (one exchange can be saved as several rows)
+  const deleteSettlement = deleteReturnItem
+    ? buildExchangeSettlements(
+        branchReturns.filter(r => r.original_bill_id === deleteReturnItem.original_bill_id), [], {}
+      ).find(s => s.rows.some(r => r.ex.id === deleteReturnItem.id))
+    : null;
+
   const handleViewSaleBill = (bill) => {
     const subtotal = (bill.bill_items || []).reduce((sum, bi) => sum + Number(bi.price_at_sale || 0) * bi.quantity, 0);
-    const discount = Math.max(0, subtotal - Number(bill.total_amount || 0));
+    const discount = resolveBillDiscount(bill);
     setViewingBillPreview({
       type: 'sale',
       id: bill.id,
@@ -202,6 +207,7 @@ const Exchanges = () => {
       payment: bill.payment_method || 'Cash',
       subtotal: subtotal,
       discount: discount,
+      creditUsed: resolveBillPaymentBreakdown(bill).creditAmt,
       total: Number(bill.total_amount || 0),
       items: (bill.bill_items || []).map(bi => ({
         category: bi.products?.category || 'Item',
@@ -254,10 +260,14 @@ const Exchanges = () => {
     setEditCustomerName(bill.customer_name || 'Walk-in Customer');
     setEditCustomerPhone(bill.customer_phone || '');
 
+    const { cashAmt, isStoreCreditOnly } = resolveBillPaymentBreakdown(bill);
     const pmLower = (bill.payment_method || '').toLowerCase();
-    if (pmLower.includes('split')) {
+    if (isStoreCreditOnly) {
+      setEditPaymentMethod('Store Credit');
+      setEditSplitCash('');
+    } else if (pmLower.includes('split')) {
       setEditPaymentMethod('Split');
-      setEditSplitCash(bill.split_cash !== undefined && bill.split_cash !== null ? String(bill.split_cash) : '');
+      setEditSplitCash(String(cashAmt));
     } else if (pmLower.includes('upi')) {
       setEditPaymentMethod('UPI');
       setEditSplitCash('');
@@ -303,15 +313,26 @@ const Exchanges = () => {
       finalPayMethod = 'UPI';
     }
 
+    // Keep the store credit used on this bill; without it the credit would look like a discount
+    const { creditAmt, isStoreCreditOnly } = resolveBillPaymentBreakdown(editingBill);
+    if (creditAmt > 0) {
+      const base = editPaymentMethod === 'Split' ? finalPayMethod : `${finalPayMethod} (₹${totalAmt})`;
+      finalPayMethod = `${base} + Credit Note: ₹${creditAmt}`;
+    }
+
     setSavingBillEdit(true);
     try {
       const updatePayload = {
         customer_name: editCustomerName.trim() || 'Walk-in Customer',
         customer_phone: editCustomerPhone.trim() || null,
-        payment_method: finalPayMethod,
-        split_cash: finalSplitCash,
-        split_upi: finalSplitUpi,
       };
+
+      // A bill settled fully by store credit has no cash or UPI to change
+      if (!isStoreCreditOnly) {
+        updatePayload.payment_method = finalPayMethod;
+        updatePayload.split_cash = finalSplitCash;
+        updatePayload.split_upi = finalSplitUpi;
+      }
 
       if (editBillDate) {
         updatePayload.created_at = new Date(editBillDate).toISOString();
@@ -1080,12 +1101,14 @@ const Exchanges = () => {
                     </div>
                     <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                       <span>Discount Given:</span>
-                      <span>-₹{(() => {
-                        const sub = (completedExchange.originalBill.bill_items || []).reduce((s, bi) => s + Number(bi.price_at_sale) * bi.quantity, 0);
-                        const disc = Math.max(0, sub - Number(completedExchange.originalBill.total_amount || 0));
-                        return disc.toLocaleString('en-IN');
-                      })()}</span>
+                      <span>-₹{resolveBillDiscount(completedExchange.originalBill).toLocaleString('en-IN')}</span>
                     </div>
+                    {resolveBillPaymentBreakdown(completedExchange.originalBill).creditAmt > 0 && (
+                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                        <span>Store Credit Used:</span>
+                        <span>-₹{resolveBillPaymentBreakdown(completedExchange.originalBill).creditAmt.toLocaleString('en-IN')}</span>
+                      </div>
+                    )}
                     <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 'bold', color: '#000', marginTop: '2px' }}>
                       <span>Paid Total:</span>
                       <span>₹{Number(completedExchange.originalBill.total_amount).toLocaleString('en-IN')}</span>
@@ -1178,12 +1201,14 @@ const Exchanges = () => {
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                   <span>Discount Given:</span>
-                  <span>-₹{(() => {
-                    const sub = (viewingReturnHistory.bill.bill_items || []).reduce((s, bi) => s + Number(bi.price_at_sale) * bi.quantity, 0);
-                    const disc = Math.max(0, sub - Number(viewingReturnHistory.bill.total_amount || 0));
-                    return disc.toLocaleString('en-IN');
-                  })()}</span>
+                  <span>-₹{resolveBillDiscount(viewingReturnHistory.bill).toLocaleString('en-IN')}</span>
                 </div>
+                {resolveBillPaymentBreakdown(viewingReturnHistory.bill).creditAmt > 0 && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span>Store Credit Used:</span>
+                    <span>-₹{resolveBillPaymentBreakdown(viewingReturnHistory.bill).creditAmt.toLocaleString('en-IN')}</span>
+                  </div>
+                )}
                 <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 'bold', color: '#000', marginTop: '4px' }}>
                   <span>Paid Total:</span>
                   <span>₹{Number(viewingReturnHistory.bill.total_amount).toLocaleString('en-IN')}</span>
@@ -1352,7 +1377,7 @@ const Exchanges = () => {
                   </tbody>
                 </table>
 
-                {viewingBillPreview.discount > 0 && (
+                {(viewingBillPreview.discount > 0 || viewingBillPreview.creditUsed > 0) && (
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', paddingBottom: '4px', color: '#555' }}>
                     <span>Subtotal:</span>
                     <span>₹{viewingBillPreview.subtotal.toLocaleString('en-IN')}</span>
@@ -1362,6 +1387,12 @@ const Exchanges = () => {
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', paddingBottom: '4px', color: '#555' }}>
                     <span>Discount:</span>
                     <span>-₹{viewingBillPreview.discount.toLocaleString('en-IN')}</span>
+                  </div>
+                )}
+                {viewingBillPreview.creditUsed > 0 && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', paddingBottom: '4px', color: '#555' }}>
+                    <span>Store Credit Used:</span>
+                    <span>-₹{viewingBillPreview.creditUsed.toLocaleString('en-IN')}</span>
                   </div>
                 )}
                 <div style={{ borderTop: '1px solid #000', borderBottom: '1px solid #000', padding: '8px 0', display: 'flex', justifyContent: 'space-between', fontWeight: 700, fontSize: '14px', marginBottom: '16px' }}>
@@ -1465,12 +1496,14 @@ const Exchanges = () => {
                       </div>
                       <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                         <span>Discount Given:</span>
-                        <span>-₹{(() => {
-                          const sub = (viewingBillPreview.originalBill.bill_items || []).reduce((s, bi) => s + Number(bi.price_at_sale) * bi.quantity, 0);
-                          const disc = Math.max(0, sub - Number(viewingBillPreview.originalBill.total_amount || 0));
-                          return disc.toLocaleString('en-IN');
-                        })()}</span>
+                        <span>-₹{resolveBillDiscount(viewingBillPreview.originalBill).toLocaleString('en-IN')}</span>
                       </div>
+                      {resolveBillPaymentBreakdown(viewingBillPreview.originalBill).creditAmt > 0 && (
+                        <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                          <span>Store Credit Used:</span>
+                          <span>-₹{resolveBillPaymentBreakdown(viewingBillPreview.originalBill).creditAmt.toLocaleString('en-IN')}</span>
+                        </div>
+                      )}
                       <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 'bold', color: '#000', marginTop: '2px' }}>
                         <span>Paid Total:</span>
                         <span>₹{Number(viewingBillPreview.originalBill.total_amount).toLocaleString('en-IN')}</span>
@@ -1597,7 +1630,7 @@ const Exchanges = () => {
                 </tbody>
               </table>
               <div className="pb-total" style={{ flexDirection: 'column', gap: '4px' }}>
-                {printData.discount > 0 && (
+                {(printData.discount > 0 || printData.creditUsed > 0) && (
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', paddingBottom: '4px', color: '#555' }}>
                     <span>Subtotal:</span>
                     <span>₹{printData.subtotal.toLocaleString('en-IN')}</span>
@@ -1607,6 +1640,12 @@ const Exchanges = () => {
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', paddingBottom: '4px', color: '#555' }}>
                     <span>Discount:</span>
                     <span>-₹{printData.discount.toLocaleString('en-IN')}</span>
+                  </div>
+                )}
+                {printData.creditUsed > 0 && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', paddingBottom: '4px', color: '#555' }}>
+                    <span>Store Credit Used:</span>
+                    <span>-₹{printData.creditUsed.toLocaleString('en-IN')}</span>
                   </div>
                 )}
                 <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 'bold' }}>
@@ -1713,6 +1752,11 @@ const Exchanges = () => {
               <span style={{ fontSize: '12px', color: '#b45309', background: '#fef3c7', padding: '4px 8px', borderRadius: '4px', display: 'inline-block', marginTop: '10px' }}>
                 💳 Any Store Credit Note issued for this bill will be automatically deleted.
               </span>
+              {resolveBillPaymentBreakdown(deleteBillItem).creditAmt > 0 && (
+                <span style={{ fontSize: '12px', color: '#166534', background: '#dcfce7', padding: '4px 8px', borderRadius: '4px', display: 'inline-block', marginTop: '6px' }}>
+                  ↩️ ₹{resolveBillPaymentBreakdown(deleteBillItem).creditAmt.toLocaleString('en-IN')} store credit used on this bill will be returned to the customer.
+                </span>
+              )}
             </p>
 
             <div style={{ display: 'flex', gap: '12px', justifyContent: 'center' }}>
@@ -1720,24 +1764,35 @@ const Exchanges = () => {
                 className="btn btn-secondary"
                 style={{ flex: 1, padding: '12px', fontSize: '13px', fontWeight: '600' }}
                 onClick={() => setDeleteBillItem(null)}
+                disabled={deletingBill}
               >
                 Cancel
               </button>
               <button
                 className="btn btn-danger"
                 style={{ flex: 1, padding: '12px', fontSize: '13px', fontWeight: '600', background: 'var(--danger)', color: 'var(--white)', border: 'none' }}
+                disabled={deletingBill}
                 onClick={async () => {
+                  setDeletingBill(true);
                   try {
-                    await db.deleteBill(deleteBillItem.id);
-                    toast.success('Bill & associated credit notes deleted');
+                    const { creditReturned, creditError } = await db.deleteBill(deleteBillItem.id);
+                    if (creditError) {
+                      toast.error(creditError, { duration: 20000 });
+                    } else {
+                      toast.success(creditReturned > 0
+                        ? `Bill deleted. ₹${creditReturned.toLocaleString('en-IN')} store credit returned to the customer.`
+                        : 'Bill & associated credit notes deleted');
+                    }
                     setDeleteBillItem(null);
                     loadBills();
                   } catch (err) {
                     toast.error('Failed to delete bill: ' + err.message);
+                  } finally {
+                    setDeletingBill(false);
                   }
                 }}
               >
-                🗑️ Yes, Delete
+                {deletingBill ? 'Deleting...' : '🗑️ Yes, Delete'}
               </button>
             </div>
           </div>
@@ -1757,10 +1812,21 @@ const Exchanges = () => {
             <p style={{ color: 'var(--text-muted)', fontSize: '14px', lineHeight: '1.6', marginBottom: '24px' }}>
               Are you sure you want to permanently delete this return record?<br /><br />
               <strong style={{ color: 'var(--dark)', fontSize: '16px' }}>Reason: {deleteReturnItem.return_reason}</strong><br />
-              <strong style={{ color: '#DC2626', fontSize: '18px' }}>Settlement: ₹{Math.abs(deleteReturnItem.net_amount || 0)}</strong><br />
-              <span style={{ fontSize: '12px', color: '#b45309', background: '#fef3c7', padding: '4px 8px', borderRadius: '4px', display: 'inline-block', marginTop: '10px' }}>
-                💳 Any Store Credit Note issued for this return will be automatically deleted.
-              </span>
+              <strong style={{ color: '#DC2626', fontSize: '18px' }}>
+                {!deleteSettlement || deleteSettlement.net === 0
+                  ? 'Settlement: ₹0'
+                  : `${deleteSettlement.net > 0 ? 'Customer paid' : (deleteSettlement.creditIssued > 0 ? 'Credit issued' : 'Cash refunded')}: ₹${Math.abs(deleteSettlement.net).toLocaleString('en-IN')}`}
+              </strong><br />
+              {deleteSettlement?.rows.length > 1 && (
+                <span style={{ fontSize: '12px', color: '#991b1b', background: '#fee2e2', padding: '4px 8px', borderRadius: '4px', display: 'inline-block', marginTop: '10px' }}>
+                  This entry is part of one exchange with {deleteSettlement.rows.length} entries. All {deleteSettlement.rows.length} will be deleted together.
+                </span>
+              )}
+              {deleteSettlement?.creditIssued > 0 && (
+                <span style={{ fontSize: '12px', color: '#b45309', background: '#fef3c7', padding: '4px 8px', borderRadius: '4px', display: 'inline-block', marginTop: '10px' }}>
+                  💳 The ₹{deleteSettlement.creditIssued.toLocaleString('en-IN')} Store Credit Note issued for it will be cancelled.
+                </span>
+              )}
             </p>
 
             <div style={{ display: 'flex', gap: '12px', justifyContent: 'center' }}>
@@ -1768,20 +1834,27 @@ const Exchanges = () => {
                 className="btn btn-secondary"
                 style={{ flex: 1, padding: '12px', fontSize: '13px', fontWeight: '600' }}
                 onClick={() => setDeleteReturnItem(null)}
+                disabled={deletingReturn}
               >
                 Cancel
               </button>
               <button
                 className="btn btn-danger"
                 style={{ flex: 1, padding: '12px', fontSize: '13px', fontWeight: '600', background: 'var(--danger)', color: 'var(--white)', border: 'none' }}
+                disabled={deletingReturn}
                 onClick={async () => {
+                  setDeletingReturn(true);
                   try {
-                    await db.deleteReturn(deleteReturnItem.id);
-                    toast.success('Return record deleted');
-                    const retId = deleteReturnItem.id;
+                    const { deletedIds, creditCancelled, creditShortfall } = await db.deleteReturn(deleteReturnItem.id);
+                    toast.success(creditCancelled > 0
+                      ? `Return deleted. ₹${creditCancelled.toLocaleString('en-IN')} store credit cancelled.`
+                      : 'Return record deleted');
+                    if (creditShortfall > 0) {
+                      toast.error(`₹${creditShortfall.toLocaleString('en-IN')} of this credit note could not be cancelled because the customer's balance was too low. It may already have been spent.`, { duration: 20000 });
+                    }
                     setDeleteReturnItem(null);
                     if (viewingReturnHistory) {
-                      const updatedRets = viewingReturnHistory.returns.filter(r => r.id !== retId);
+                      const updatedRets = viewingReturnHistory.returns.filter(r => !deletedIds.includes(r.id));
                       if (updatedRets.length === 0) {
                         setViewingReturnHistory(null);
                       } else {
@@ -1791,10 +1864,12 @@ const Exchanges = () => {
                     loadBills();
                   } catch (err) {
                     toast.error('Failed to delete return: ' + err.message);
+                  } finally {
+                    setDeletingReturn(false);
                   }
                 }}
               >
-                🗑️ Yes, Delete
+                {deletingReturn ? 'Deleting...' : '🗑️ Yes, Delete'}
               </button>
             </div>
           </div>
@@ -1892,6 +1967,7 @@ const Exchanges = () => {
                   className="form-control"
                   style={{ width: '100%', marginBottom: editPaymentMethod === 'Split' ? '12px' : 0, fontWeight: 600 }}
                   value={editPaymentMethod}
+                  disabled={editPaymentMethod === 'Store Credit'}
                   onChange={(e) => {
                     const newMode = e.target.value;
                     setEditPaymentMethod(newMode);
@@ -1906,7 +1982,13 @@ const Exchanges = () => {
                   <option value="Cash">💵 Cash</option>
                   <option value="UPI">📱 UPI / GPay / PhonePe</option>
                   <option value="Split">💳 Split (Cash + UPI)</option>
+                  {editPaymentMethod === 'Store Credit' && <option value="Store Credit">🎟️ Store Credit (Full Voucher Settlement)</option>}
                 </select>
+                {resolveBillPaymentBreakdown(editingBill).creditAmt > 0 && (
+                  <div style={{ fontSize: '11px', color: '#64748b', marginTop: '6px' }}>
+                    🎟️ Store credit used on this bill: <strong>₹{resolveBillPaymentBreakdown(editingBill).creditAmt.toLocaleString('en-IN')}</strong> (kept when you save)
+                  </div>
+                )}
 
                 {/* If Split is selected */}
                 {editPaymentMethod === 'Split' && (() => {

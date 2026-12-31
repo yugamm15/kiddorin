@@ -1,6 +1,10 @@
 import { supabase } from './supabaseClient';
 import { createClient } from '@supabase/supabase-js';
 import { hashPassword } from '../utils/security';
+import { getNetRevenue, buildExchangeSettlements, isDefectiveReturn, resolveBillPaymentBreakdown, round2 } from '../utils/reportCalculations';
+
+// Bill columns needed to work out net revenue
+const BILL_REVENUE_COLUMNS = 'id, total_amount, payment_method, split_cash, split_upi, created_at, branch_id, bill_items(price_at_sale, quantity)';
 
 class SupabaseDB {
   constructor() {
@@ -223,7 +227,11 @@ class SupabaseDB {
           purchase_price: parseFloat(productData.purchase_price),
           selling_price: parseFloat(productData.selling_price),
           dealer_id: targetDealerId,
-          dealer_name: resolvedDealerName || existing.dealer_name || null
+          dealer_name: resolvedDealerName || existing.dealer_name || null,
+          // A deleted product is brought back with the details entered now
+          ...(existing.is_active === false
+            ? { is_active: true, category: productData.category, gender: productData.gender }
+            : {})
         })
         .eq('id', existing.id)
         .select()
@@ -311,6 +319,7 @@ class SupabaseDB {
       .select('id')
       .ilike('design_number', design_number.trim())
       .eq('branch_id', branch_id)
+      .eq('is_active', true)
       .limit(1);
     if (error) return false;
     return data && data.length > 0;
@@ -356,13 +365,17 @@ class SupabaseDB {
     return data || [];
   }
 
+  // Hides the product instead of erasing it: its purchases, sales and returns are still needed
+  // by the reports. Adding the same design/size/colour again, or a returned item, brings it back.
   async deleteProduct(product_id) {
     if (!product_id) return false;
-    // First delete any purchases linked to this product
-    await supabase.from('purchases').delete().eq('product_id', product_id);
-    // Delete the product
-    const { error } = await supabase.from('products').delete().eq('id', product_id);
+    const { data, error } = await supabase
+      .from('products')
+      .update({ is_active: false, quantity: 0 })
+      .eq('id', product_id)
+      .select('id');
     if (error) throw error;
+    if (!data || data.length === 0) throw new Error('Product not found. Please refresh the page.');
     this.cache = {}; // invalidate cache
     return true;
   }
@@ -504,7 +517,8 @@ class SupabaseDB {
         let q = supabase
           .from('products')
           .select('id, quantity')
-          .eq('is_active', true);
+          .eq('is_active', true)
+          .order('id');
 
         if (branch_id && branch_id !== 'all') {
           q = q.eq('branch_id', branch_id);
@@ -525,7 +539,8 @@ class SupabaseDB {
       const getBillsQuery = () => {
         let q = supabase
           .from('bills')
-          .select('id, total_amount, payment_method, created_at, branch_id');
+          .select(BILL_REVENUE_COLUMNS)
+          .order('id');
 
         if (branch_id && branch_id !== 'all') {
           q = q.eq('branch_id', branch_id);
@@ -536,21 +551,17 @@ class SupabaseDB {
       const validBills = await this.fetchAll(getBillsQuery);
 
       const todaySalesCount = validBills.length;
-      let totalRevenue = validBills.reduce((sum, b) => sum + Number(b.total_amount || 0), 0);
 
-      // Factor in Returns & Exchanges net amounts to total revenue
       const getExQuery = () => {
-        let q = supabase.from('returns_exchanges').select('net_amount, branch_id');
+        let q = supabase.from('returns_exchanges').select('*').order('id');
         if (branch_id && branch_id !== 'all') {
           q = q.eq('branch_id', branch_id);
         }
         return q;
       };
       const exData = await this.fetchAll(getExQuery);
-      if (exData && exData.length > 0) {
-        const netEx = exData.reduce((sum, e) => sum + Number(e.net_amount || 0), 0);
-        totalRevenue += netEx;
-      }
+      // Total Revenue after discounts, returns and exchanges (same as the Branch-wise Report)
+      const totalRevenue = getNetRevenue(validBills, exData);
 
       // 3. Branches Count
       const { count: totalBranches } = await supabase
@@ -574,7 +585,7 @@ class SupabaseDB {
         totalStock,
         totalProducts,
         todaySalesCount,
-        todayRevenue: Math.max(0, totalRevenue),
+        todayRevenue: totalRevenue,
         totalBranches: totalBranches || 1,
         lowStockAlerts,
         recentTransactions: recentTransactions || []
@@ -599,15 +610,18 @@ class SupabaseDB {
 
     const branchesWithStats = await Promise.all(branches.map(async (branch) => {
       const prods = await this.fetchAll(() =>
-        supabase.from('products').select('quantity').eq('branch_id', branch.id).eq('is_active', true)
+        supabase.from('products').select('quantity').eq('branch_id', branch.id).eq('is_active', true).order('id')
       );
       const stockItems = prods ? prods.reduce((sum, p) => sum + (Number(p.quantity) || 0), 0) : 0;
 
       const bills = await this.fetchAll(() =>
-        supabase.from('bills').select('total_amount').eq('branch_id', branch.id)
+        supabase.from('bills').select(BILL_REVENUE_COLUMNS).eq('branch_id', branch.id).order('id')
       );
       const totalBills = bills ? bills.length : 0;
-      const totalRevenue = bills ? bills.reduce((sum, b) => sum + Number(b.total_amount || 0), 0) : 0;
+      const exchanges = await this.fetchAll(() =>
+        supabase.from('returns_exchanges').select('*').eq('branch_id', branch.id).order('id')
+      );
+      const totalRevenue = getNetRevenue(bills, exchanges);
 
       // Find an admin user for this branch
       const { data: admins } = await supabase.from('users').select('email').eq('branch_id', branch.id).limit(1);
@@ -747,31 +761,34 @@ class SupabaseDB {
     if (!bill_id) return false;
 
     // 0. Fetch bill details
-    const { data: bill } = await supabase.from('bills').select('*').eq('id', bill_id).maybeSingle();
+    const { data: bill, error: billErr } = await supabase
+      .from('bills').select('*, bill_items(price_at_sale, quantity)').eq('id', bill_id).maybeSingle();
+    if (billErr) throw billErr;
+    if (!bill) throw new Error('This bill was already deleted. Please refresh the page.');
 
-    // 1. Find and reverse any returns/exchanges linked to this bill, including credit notes
-    const { data: rets } = await supabase.from('returns_exchanges').select('*').eq('original_bill_id', bill_id);
-    if (rets && rets.length > 0) {
-      // Calculate total credit note balance generated from returns on this bill
-      let totalCreditIssued = 0;
-      rets.forEach(r => {
-        if (Number(r.net_amount) < 0) {
-          totalCreditIssued += Math.abs(Number(r.net_amount));
-        }
-      });
+    const { data: rets, error: retErr } = await supabase
+      .from('returns_exchanges').select('*').eq('original_bill_id', bill_id);
+    if (retErr) throw retErr;
 
-      // Reverse and deduct this credit note from customer_credits table
-      const custPhone = (bill?.customer_phone || rets[0]?.customer_phone || '').trim();
-      const branchId = bill?.branch_id || rets[0]?.branch_id;
-      if (totalCreditIssued > 0 && custPhone) {
-        await this.deductCustomerCredit(custPhone, branchId, totalCreditIssued);
-      }
-
-      // Reverse stock changes and delete all return records (skip individual credit deduction since handled in bulk above)
-      for (const r of rets) {
-        await this.deleteReturn(r.id, true);
-      }
+    // Store credit the customer spent on this bill goes back to them; credit notes issued for
+    // its returns are cancelled.
+    const creditUsed = resolveBillPaymentBreakdown(bill).creditAmt;
+    const settlements = buildExchangeSettlements(rets, [bill], {});
+    const creditIssued = round2(settlements.reduce((s, x) => s + x.creditIssued, 0));
+    const custPhone = (bill.customer_phone || rets?.find(r => r.customer_phone)?.customer_phone || '').trim();
+    if (creditUsed > 0 && !custPhone) {
+      throw new Error(`₹${creditUsed} store credit was used on this bill, but it has no phone number to return it to. Edit the bill and add the customer's phone number first.`);
     }
+
+    // Net change per phone: a return can be credited to a different number than the bill's
+    const creditChanges = { [custPhone]: creditUsed };
+    settlements.forEach(({ first, creditIssued: issued }) => {
+      const phone = (first.customer_phone || '').trim() || custPhone;
+      creditChanges[phone] = round2((creditChanges[phone] || 0) - issued);
+    });
+
+    // 1. Reverse stock changes and delete all return records (credit is settled once in step 4)
+    await this.deleteReturnRows((rets || []).map(r => r.id));
 
     // 2. Find all bill items and restore stock to inventory
     const { data: bItems } = await supabase.from('bill_items').select('*').eq('bill_id', bill_id);
@@ -780,7 +797,7 @@ class SupabaseDB {
         if (bi.product_id) {
           const { data: prod } = await supabase.from('products').select('quantity').eq('id', bi.product_id).maybeSingle();
           if (prod) {
-            await supabase.from('products').update({ quantity: Number(prod.quantity) + Number(bi.quantity) }).eq('id', bi.product_id);
+            await supabase.from('products').update({ quantity: Number(prod.quantity) + Number(bi.quantity), is_active: true }).eq('id', bi.product_id);
           }
         }
       }
@@ -788,51 +805,90 @@ class SupabaseDB {
 
     // 3. Delete bill items and bill record
     await supabase.from('bill_items').delete().eq('bill_id', bill_id);
-    const { error } = await supabase.from('bills').delete().eq('id', bill_id);
+    const { data: deleted, error } = await supabase.from('bills').delete().eq('id', bill_id).select('id');
     if (error) throw error;
     this.cache = {}; // invalidate cache
-    return true;
+
+    // 4. Settle the customer's credit balance once, and only if this call removed the bill
+    const result = { creditReturned: 0, creditCancelled: 0, creditError: null };
+    if (!deleted || deleted.length === 0) return result;
+    try {
+      for (const [phone, change] of Object.entries(creditChanges)) {
+        if (!phone) continue;
+        if (change > 0) {
+          await this.addCustomerCredit(phone, bill.branch_id, change, bill.customer_name);
+        } else if (change < 0) {
+          await this.deductCustomerCredit(phone, bill.branch_id, -change);
+        }
+      }
+      result.creditReturned = creditUsed;
+      result.creditCancelled = creditIssued;
+    } catch (err) {
+      console.error('Credit balance update failed after bill deletion:', err);
+      result.creditError = `Bill deleted, but the store credit of ${custPhone} was not updated (₹${creditUsed} to return, ₹${creditIssued} to cancel). Please note this down.`;
+    }
+    return result;
   }
 
-  async deleteReturn(return_id, skipCreditDeduction = false) {
-    if (!return_id) return false;
-    // 1. Fetch return record to reverse stock changes and credit note
-    const { data: ret } = await supabase.from('returns_exchanges').select('*').eq('id', return_id).maybeSingle();
-    if (ret) {
-      // Reverse returned item stock (we added stock during return, so subtract it back)
-      if (ret.returned_product_id && ret.return_reason !== 'Defective / Damaged') {
+  // Deletes return rows and reverses their stock changes. Only rows this call really removed are
+  // reversed, so a repeated click cannot change stock twice. Returns the removed rows.
+  async deleteReturnRows(ids) {
+    if (ids.length === 0) return [];
+    const { data: removed, error } = await supabase.from('returns_exchanges').delete().in('id', ids).select('*');
+    if (error) throw error;
+    this.cache = {}; // invalidate cache
+
+    for (const ret of removed || []) {
+      // Take the returned item back out of stock (defective items were never added to it)
+      if (ret.returned_product_id && !isDefectiveReturn(ret)) {
         const { data: retProd } = await supabase.from('products').select('quantity').eq('id', ret.returned_product_id).maybeSingle();
         if (retProd) {
           await supabase.from('products').update({ quantity: Math.max(0, Number(retProd.quantity) - Number(ret.returned_qty)) }).eq('id', ret.returned_product_id);
         }
       }
-      // Reverse exchanged item stock (we subtracted stock when issuing replacement, so add it back)
+      // Put the replacement item back into stock
       if (ret.exchanged_product_id) {
         const { data: exProd } = await supabase.from('products').select('quantity').eq('id', ret.exchanged_product_id).maybeSingle();
         if (exProd) {
-          await supabase.from('products').update({ quantity: Number(exProd.quantity) + Number(ret.exchanged_qty) }).eq('id', ret.exchanged_product_id);
-        }
-      }
-
-      // Reverse & delete Store Credit Note if this individual return generated one
-      if (!skipCreditDeduction && Number(ret.net_amount) < 0) {
-        const creditAmt = Math.abs(Number(ret.net_amount));
-        let custPhone = ret.customer_phone ? String(ret.customer_phone).trim() : '';
-        if (!custPhone && ret.original_bill_id) {
-          const { data: origBill } = await supabase.from('bills').select('customer_phone').eq('id', ret.original_bill_id).maybeSingle();
-          if (origBill?.customer_phone) custPhone = String(origBill.customer_phone).trim();
-        }
-        if (custPhone) {
-          await this.deductCustomerCredit(custPhone, ret.branch_id, creditAmt);
+          await supabase.from('products').update({ quantity: Number(exProd.quantity) + Number(ret.exchanged_qty), is_active: true }).eq('id', ret.exchanged_product_id);
         }
       }
     }
+    return removed || [];
+  }
 
-    // 2. Delete return record
-    const { error } = await supabase.from('returns_exchanges').delete().eq('id', return_id);
-    if (error) throw error;
-    this.cache = {}; // invalidate cache
-    return true;
+  // Undoes one customer return/exchange. It may be saved as several rows that were settled
+  // together, so all of them are deleted and the credit note is cancelled once, for its real amount.
+  async deleteReturn(return_id) {
+    if (!return_id) return false;
+    const { data: ret, error: retErr } = await supabase
+      .from('returns_exchanges').select('*').eq('id', return_id).maybeSingle();
+    if (retErr) throw retErr;
+    if (!ret) throw new Error('This return was already deleted. Please refresh the page.');
+
+    let related = [ret];
+    if (ret.original_bill_id) {
+      const { data, error } = await supabase
+        .from('returns_exchanges').select('*').eq('original_bill_id', ret.original_bill_id);
+      if (error) throw error;
+      related = data;
+    }
+    const settlement = buildExchangeSettlements(related, [], {}).find(s => s.rows.some(r => r.ex.id === return_id));
+    if (!settlement) throw new Error('This return was already deleted. Please refresh the page.');
+
+    let custPhone = (ret.customer_phone || '').trim();
+    if (settlement.creditIssued > 0 && !custPhone && ret.original_bill_id) {
+      const { data: origBill } = await supabase.from('bills').select('customer_phone').eq('id', ret.original_bill_id).maybeSingle();
+      custPhone = (origBill?.customer_phone || '').trim();
+    }
+
+    const removed = await this.deleteReturnRows(settlement.rows.map(r => r.ex.id));
+    const result = { deletedIds: removed.map(r => r.id), creditCancelled: 0, creditShortfall: 0 };
+    if (removed.length > 0 && settlement.creditIssued > 0) {
+      result.creditCancelled = await this.deductCustomerCredit(custPhone, ret.branch_id, settlement.creditIssued);
+      result.creditShortfall = round2(settlement.creditIssued - result.creditCancelled);
+    }
+    return result;
   }
 
   async processExchange(exchangeData) {
@@ -848,7 +904,7 @@ class SupabaseDB {
     if (exchangeData.returned_product_id && exchangeData.return_reason !== 'Defective / Damaged') {
       const { data: retProd } = await supabase.from('products').select('quantity').eq('id', exchangeData.returned_product_id).maybeSingle();
       if (retProd) {
-        await supabase.from('products').update({ quantity: Number(retProd.quantity || 0) + Number(exchangeData.returned_qty || 1) }).eq('id', exchangeData.returned_product_id);
+        await supabase.from('products').update({ quantity: Number(retProd.quantity || 0) + Number(exchangeData.returned_qty || 1), is_active: true }).eq('id', exchangeData.returned_product_id);
       }
     }
 
@@ -905,8 +961,38 @@ class SupabaseDB {
     return data ? Number(data.balance) : 0;
   }
 
+  async addCustomerCredit(phone, branch_id, amount, customer_name = null) {
+    const { data: existing, error: findErr } = await supabase
+      .from('customer_credits')
+      .select('*')
+      .eq('branch_id', branch_id)
+      .eq('customer_phone', phone)
+      .maybeSingle();
+    if (findErr) throw findErr;
+
+    // The row is removed when a balance reaches zero, so it may have to be created again
+    const { error } = existing
+      ? await supabase
+        .from('customer_credits')
+        .update({ balance: round2(Number(existing.balance || 0) + amount), updated_at: new Date().toISOString() })
+        .eq('id', existing.id)
+      : await supabase
+        .from('customer_credits')
+        .insert([{ branch_id, customer_phone: phone, customer_name, balance: amount }]);
+    if (error) throw error;
+
+    const { data: br } = await supabase.from('branches').select('customer_credits_balance').eq('id', branch_id).maybeSingle();
+    if (br) {
+      await supabase
+        .from('branches')
+        .update({ customer_credits_balance: round2(Number(br.customer_credits_balance || 0) + amount) })
+        .eq('id', branch_id);
+    }
+  }
+
+  // Returns the amount actually taken off, which is less than asked if the balance was too low
   async deductCustomerCredit(phone, branch_id, amount) {
-    if (!phone || amount <= 0) return;
+    if (!phone || amount <= 0) return 0;
     const cleanPhone = String(phone).replace(/\s+/g, '').trim();
     const last10 = cleanPhone.length >= 10 ? cleanPhone.slice(-10) : cleanPhone;
 
@@ -956,7 +1042,9 @@ class SupabaseDB {
           await supabase.from('branches').update({ customer_credits_balance: newBranchBal }).eq('id', targetBranch);
         }
       }
+      return Math.min(Number(existCredit.balance || 0), Number(amount));
     }
+    return 0;
   }
 
   async getCategories() {
@@ -1010,21 +1098,16 @@ class SupabaseDB {
   }
 
   async getExpenses(branch_id = null) {
-    try {
-      let query = supabase.from('shop_expenses').select('*').order('expense_date', { ascending: false }).order('created_at', { ascending: false });
+    return this.fetchAll(() => {
+      let query = supabase.from('shop_expenses').select('*')
+        .order('expense_date', { ascending: false })
+        .order('created_at', { ascending: false })
+        .order('id');
       if (branch_id && branch_id !== 'all') {
         query = query.eq('branch_id', branch_id);
       }
-      const { data, error } = await query;
-      if (error) {
-        console.warn("Error fetching shop_expenses (table might need creation in Supabase):", error.message);
-        return [];
-      }
-      return data || [];
-    } catch (err) {
-      console.warn("Exception in getExpenses:", err);
-      return [];
-    }
+      return query;
+    });
   }
 
   async addExpense(expenseData) {
@@ -1166,7 +1249,7 @@ class SupabaseDB {
       const { data: retProd } = await supabase.from('products').select('quantity').eq('id', prodId).maybeSingle();
       if (retProd) {
         const newQty = Number(retProd.quantity || 0) + Number(returnStockMap[prodId]);
-        await supabase.from('products').update({ quantity: newQty }).eq('id', prodId);
+        await supabase.from('products').update({ quantity: newQty, is_active: true }).eq('id', prodId);
       }
     }
 

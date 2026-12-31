@@ -1,7 +1,10 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { db } from '../services/db';
 import { supabase } from '../services/supabaseClient';
+import { round2, buildExchangeSettlements, sumPayments, getLocalDateStr, isFloatIn, isFloatOut } from '../utils/reportCalculations';
 import toast from 'react-hot-toast';
+
+const getToday = () => getLocalDateStr(new Date());
 
 const Expenses = () => {
   const [expenses, setExpenses] = useState([]);
@@ -9,9 +12,10 @@ const Expenses = () => {
   const [exchanges, setExchanges] = useState([]);
   const [branches, setBranches] = useState([]);
   const [selectedBranchFilter, setSelectedBranchFilter] = useState('all');
-  const [fromDate, setFromDate] = useState(new Date().toISOString().split('T')[0]); // Default today
-  const [toDate, setToDate] = useState(new Date().toISOString().split('T')[0]); // Default today
+  const [fromDate, setFromDate] = useState(getToday()); // Default today
+  const [toDate, setToDate] = useState(getToday()); // Default today
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [showExpenseModal, setShowExpenseModal] = useState(false);
   const [showFloatModal, setShowFloatModal] = useState(false);
   const [tableTab, setTableTab] = useState('all'); // 'all', 'expenses', 'float'
@@ -23,7 +27,7 @@ const Expenses = () => {
     amount: '',
     category: 'Worker Payment',
     payment_method: 'Cash',
-    expense_date: new Date().toISOString().split('T')[0],
+    expense_date: getToday(),
     description: ''
   });
 
@@ -31,7 +35,7 @@ const Expenses = () => {
     branch_id: '',
     type: 'in', // 'in' (Add Cash from Home) or 'out' (Return Cash to Home)
     amount: '',
-    date: new Date().toISOString().split('T')[0],
+    date: getToday(),
     description: ''
   });
 
@@ -48,31 +52,32 @@ const Expenses = () => {
   const loadData = async () => {
     setLoading(true);
     try {
-      let billsQuery = supabase.from('bills').select('total_amount, payment_method, split_cash, split_upi, created_at, branch_id');
-      if (selectedBranchFilter !== 'all') {
-        billsQuery = billsQuery.eq('branch_id', selectedBranchFilter);
-      }
-      let exQuery = supabase.from('returns_exchanges').select('net_amount, discount, payment_method, created_at, branch_id');
-      if (selectedBranchFilter !== 'all') {
-        exQuery = exQuery.eq('branch_id', selectedBranchFilter);
-      }
-      const [branchesData, expensesData, billsRes, exRes] = await Promise.all([
-        db.getBranchesWithStats(),
+      const forBranch = (query) => (
+        selectedBranchFilter !== 'all' ? query.eq('branch_id', selectedBranchFilter) : query
+      ).order('id');
+      const [branchesData, expensesData, billsData, exchangesData] = await Promise.all([
+        db.fetchAll(() => supabase.from('branches').select('*').order('id')),
         db.getExpenses(selectedBranchFilter),
-        billsQuery,
-        exQuery
+        db.fetchAll(() => forBranch(supabase.from('bills').select('id, total_amount, payment_method, split_cash, split_upi, created_at, branch_id'))),
+        db.fetchAll(() => forBranch(supabase.from('returns_exchanges').select('*')))
       ]);
-      setBranches(branchesData || []);
-      setExpenses(expensesData || []);
-      setBills(billsRes?.data || []);
-      setExchanges(exRes?.data || []);
-      
+      setBranches(branchesData);
+      setExpenses(expensesData);
+      setBills(billsData);
+      setExchanges(exchangesData);
+      setLoadFailed(false);
+
       if (branchesData && branchesData.length > 0) {
         if (!formData.branch_id) setFormData(prev => ({ ...prev, branch_id: branchesData[0].id }));
         if (!floatForm.branch_id) setFloatForm(prev => ({ ...prev, branch_id: branchesData[0].id }));
       }
     } catch (err) {
       console.error(err);
+      // Do not leave another branch's figures on screen
+      setExpenses([]);
+      setBills([]);
+      setExchanges([]);
+      setLoadFailed(true);
       toast.error('Failed to load expenses data.');
     } finally {
       setLoading(false);
@@ -115,7 +120,7 @@ const Expenses = () => {
         amount: '',
         category: 'Worker Payment',
         payment_method: 'Cash',
-        expense_date: new Date().toISOString().split('T')[0],
+        expense_date: getToday(),
         description: ''
       });
       loadData();
@@ -146,7 +151,7 @@ const Expenses = () => {
         amount: parseFloat(floatForm.amount),
         category: categoryName,
         payment_method: 'Cash',
-        expense_date: floatForm.date || new Date().toISOString().split('T')[0],
+        expense_date: floatForm.date || getToday(),
         description: floatForm.description.trim() || defaultDesc
       });
       toast.success(isIn ? '✔ Cash added from home to drawer successfully!' : '✔ Cash float returned to home recorded!', { id: toastId });
@@ -155,7 +160,7 @@ const Expenses = () => {
         branch_id: branches.length > 0 ? branches[0].id : '',
         type: 'in',
         amount: '',
-        date: new Date().toISOString().split('T')[0],
+        date: getToday(),
         description: ''
       });
       loadData();
@@ -195,7 +200,7 @@ const Expenses = () => {
   // Helper to check if date falls in range
   const isDateInRange = (dateStr) => {
     if (!dateStr) return false;
-    const d = dateStr.split('T')[0];
+    const d = getLocalDateStr(dateStr);
     if (fromDate && d < fromDate) return false;
     if (toDate && d > toDate) return false;
     return true;
@@ -204,95 +209,34 @@ const Expenses = () => {
   // Filter by selected date range
   const filteredRecords = expenses.filter(e => isDateInRange(e.expense_date || e.created_at));
   const filteredBills = bills.filter(b => isDateInRange(b.created_at));
-  const filteredExchanges = exchanges.filter(ex => isDateInRange(ex.created_at));
+  const settlements = useMemo(() => buildExchangeSettlements(exchanges, [], {}), [exchanges]);
+  const filteredSettlements = settlements.filter(s => isDateInRange(s.first.created_at));
 
   // Categorize records: Float vs Operational Expenses
-  const isFloatIn = (e) => e.category === 'Cash In (Home Float)' || e.category === 'Cash In (From Home)';
-  const isFloatOut = (e) => e.category === 'Cash Out (Return to Home)' || e.category === 'Cash Out (Home Return)';
   const isOperationalExpense = (e) => !isFloatIn(e) && !isFloatOut(e);
-
-  const homeCashIn = filteredRecords.filter(isFloatIn).reduce((sum, e) => sum + Number(e.amount || 0), 0);
-  const homeCashOut = filteredRecords.filter(isFloatOut).reduce((sum, e) => sum + Number(e.amount || 0), 0);
 
   const operationalExpenses = filteredRecords.filter(isOperationalExpense);
   const totalExpenseOutflow = operationalExpenses.reduce((sum, exp) => sum + Number(exp.amount || 0), 0);
-  const cashExpenseOutflow = operationalExpenses.filter(e => e.payment_method === 'Cash').reduce((sum, exp) => sum + Number(exp.amount || 0), 0);
-  const upiExpenseOutflow = operationalExpenses.filter(e => e.payment_method === 'UPI').reduce((sum, exp) => sum + Number(exp.amount || 0), 0);
 
-  // Calculate Sales Inflow
-  let cashSales = 0;
-  let upiSales = 0;
-  let creditRedeemed = 0;
-  filteredBills.forEach(b => {
-    const pm = (b.payment_method || '').toLowerCase();
-    const tot = Number(b.total_amount || 0);
+  // Same calculation as the Payment Report
+  const {
+    salesCash: cashSales, salesUpi: upiSales,
+    exchangeCashIn, exchangeUpiIn, exchangeCashRefund,
+    cashExpenses: cashExpenseOutflow, upiExpenses: upiExpenseOutflow,
+    floatIn: homeCashIn, floatOut: homeCashOut,
+    cashMovement, netUpiInBank
+  } = sumPayments({ bills: filteredBills, settlements: filteredSettlements, expenses: filteredRecords });
 
-    const credMatch = (b.payment_method || '').match(/Credit\s*(?:Note)?\s*:\s*₹?([\d.]+)/i) || 
-                      (b.payment_method || '').match(/Store Credit\s*\(\s*₹?([\d.]+)\s*\)/i);
-    if (credMatch) {
-      creditRedeemed += parseFloat(credMatch[1]) || 0;
-    } else if (pm.includes('store credit') || pm.includes('credit note')) {
-      if (!pm.includes('cash') && !pm.includes('upi') && !pm.includes('gpay') && !pm.includes('split')) {
-        creditRedeemed += tot;
-      }
-    }
+  // Cash already in the drawer when the selected period starts
+  const isBeforePeriod = (dateStr) => !!fromDate && !!dateStr && getLocalDateStr(dateStr) < fromDate;
+  const openingCash = fromDate ? sumPayments({
+    bills: bills.filter(b => isBeforePeriod(b.created_at)),
+    settlements: settlements.filter(s => isBeforePeriod(s.first.created_at)),
+    expenses: expenses.filter(e => isBeforePeriod(e.expense_date || e.created_at))
+  }).cashMovement : 0;
 
-    const sc = Number(b.split_cash || 0);
-    const su = Number(b.split_upi || 0);
-
-    if (sc > 0 || su > 0) {
-      cashSales += sc;
-      upiSales += su;
-    } else if (pm.includes('split')) {
-      const match = pm.match(/Cash:\s*₹?([\d.]+).*?(?:GPay|UPI):\s*₹?([\d.]+)/i) || (b.payment_method || '').match(/₹?([\d.]+).*?₹?([\d.]+)/);
-      if (match) {
-        cashSales += parseFloat(match[1]) || 0;
-        upiSales += parseFloat(match[2]) || 0;
-      } else {
-        cashSales += tot / 2;
-        upiSales += tot / 2;
-      }
-    } else if (pm.includes('upi') || pm.includes('gpay')) {
-      upiSales += tot;
-    } else if (pm.includes('cash')) {
-      cashSales += tot;
-    } else if (pm.includes('store credit') || pm.includes('credit note')) {
-      // Pure store credit voucher; no cash or UPI in drawer
-    } else {
-      cashSales += tot;
-    }
-  });
-
-  // Calculate Exchange Cash & UPI Inflow / Refunds
-  let exchangeCashIn = 0;
-  let exchangeUpiIn = 0;
-  let exchangeCashRefund = 0;
-  filteredExchanges.forEach(ex => {
-    const net = Number(ex.net_amount || 0);
-    const discount = Number(ex.discount || 0);
-    const actualNet = net - (net > 0 ? discount : 0);
-    const pm = (ex.payment_method || '').toLowerCase();
-    if (actualNet > 0) {
-      if (pm.includes('cash')) exchangeCashIn += actualNet;
-      else if (pm.includes('upi') || pm.includes('gpay')) exchangeUpiIn += actualNet;
-      else if (pm.includes('split')) {
-        exchangeCashIn += actualNet / 2;
-        exchangeUpiIn += actualNet / 2;
-      } else {
-        exchangeCashIn += actualNet;
-      }
-    } else if (actualNet < 0 && (pm.includes('cash refund') || pm.includes('cash_refund'))) {
-      exchangeCashRefund += Math.abs(actualNet);
-    }
-  });
-
-  const totalSales = cashSales + upiSales;
-
-  // Accurate Net Drawer Cash Balance:
-  // Net Drawer Cash = Sales Cash + Exchange Cash + Home Cash In - Home Cash Out - Cash Expenses Paid - Cash Refunds
-  const netCashInDrawer = (cashSales + exchangeCashIn + homeCashIn) - (cashExpenseOutflow + homeCashOut + exchangeCashRefund);
-  const netUpiInBank = (upiSales + exchangeUpiIn) - upiExpenseOutflow;
-  const totalNetBalance = netCashInDrawer + netUpiInBank;
+  const netCashInDrawer = round2(openingCash + cashMovement);
+  const totalNetBalance = round2(netCashInDrawer + netUpiInBank);
 
   // Display Table list according to active tab
   const displayedRows = filteredRecords.filter(r => {
@@ -332,7 +276,11 @@ const Expenses = () => {
 
     // Add empty row and summary rows at the bottom
     rows.push([]);
-    rows.push(["Summary", "", "", "", "Home Cash In (+)", homeCashIn, ""]);
+    rows.push(["Summary", "", "", "", "Opening Cash in Drawer", openingCash, ""]);
+    rows.push(["", "", "", "", "Cash Sales (+)", cashSales, ""]);
+    rows.push(["", "", "", "", "Exchange Cash (+)", exchangeCashIn, ""]);
+    rows.push(["", "", "", "", "Cash Refunds (-)", "", exchangeCashRefund]);
+    rows.push(["", "", "", "", "Home Cash In (+)", homeCashIn, ""]);
     rows.push(["", "", "", "", "Home Cash Returned (-)", "", homeCashOut]);
     rows.push(["", "", "", "", "Shop Cash Expenses (-)", "", cashExpenseOutflow]);
     rows.push(["", "", "", "", "Shop UPI Expenses (-)", "", upiExpenseOutflow]);
@@ -350,7 +298,7 @@ const Expenses = () => {
     toast.success("Excel / CSV file exported successfully!");
   };
 
-  const dateRangeText = (fromDate && toDate && fromDate === toDate && fromDate === new Date().toISOString().split('T')[0])
+  const dateRangeText = (fromDate && toDate && fromDate === toDate && fromDate === getToday())
     ? "TODAY'S"
     : (fromDate || toDate)
       ? `${fromDate || 'Start'} to ${toDate || 'Present'}`
@@ -393,7 +341,7 @@ const Expenses = () => {
             ) : null}
             <button 
               onClick={() => {
-                const today = new Date().toISOString().split('T')[0];
+                const today = getToday();
                 setFromDate(today);
                 setToDate(today);
               }} 
@@ -441,6 +389,12 @@ const Expenses = () => {
         </div>
       </div>
 
+      {loadFailed && (
+        <div className="alert alert-danger" style={{ display: 'block', marginBottom: '16px' }}>
+          Could not load the data, so the totals below are not correct. Please refresh the page.
+        </div>
+      )}
+
       {/* NET FUNDS SUMMARY BANNER */}
       <div style={{ marginBottom: '24px' }}>
         <div style={{ fontSize: '13px', fontWeight: 700, color: 'var(--dark)', marginBottom: '12px', display: 'flex', alignItems: 'center', gap: '8px', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
@@ -462,6 +416,7 @@ const Expenses = () => {
             
             {/* Detailed Drawer Breakdown */}
             <div style={{ fontSize: '11px', color: '#374151', marginTop: '14px', paddingTop: '10px', borderTop: '1px solid #DCFCE7', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
+              {fromDate && <div>Opening Cash: <strong>₹{openingCash.toLocaleString('en-IN')}</strong></div>}
               <div>Sales Cash: <strong style={{ color: '#15803D' }}>+₹{cashSales.toLocaleString('en-IN')}</strong></div>
               <div>Added from Home: <strong style={{ color: '#059669' }}>+₹{homeCashIn.toLocaleString('en-IN')}</strong></div>
               <div>Returned to Home: <strong style={{ color: '#D97706' }}>-₹{homeCashOut.toLocaleString('en-IN')}</strong></div>
@@ -484,6 +439,7 @@ const Expenses = () => {
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', color: '#1E40AF', marginTop: '14px', paddingTop: '12px', borderTop: '1px solid #DBEAFE' }}>
               <span>Sales UPI: <strong>+₹{upiSales.toLocaleString('en-IN')}</strong></span>
+              {exchangeUpiIn > 0 && <span>Exchange UPI: <strong>+₹{exchangeUpiIn.toLocaleString('en-IN')}</strong></span>}
               <span>UPI Expenses: <strong style={{ color: '#DC2626' }}>-₹{upiExpenseOutflow.toLocaleString('en-IN')}</strong></span>
             </div>
           </div>

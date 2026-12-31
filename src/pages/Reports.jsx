@@ -1,9 +1,13 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { usePricePrivacy } from '../context/PricePrivacyContext';
 import MaskedPrice from '../components/MaskedPrice';
 import { supabase } from '../services/supabaseClient';
 import { db } from '../services/db';
+import {
+  round2, allocateDiscount, getBillSubtotal, getBillNetSale, resolveBillPaymentBreakdown, resolveBillDiscount,
+  buildExchangeSettlements, buildCostLookup, isDefectiveReturn, getLocalDateStr, sumPayments
+} from '../utils/reportCalculations';
 import toast from 'react-hot-toast';
 import * as XLSX from 'xlsx';
 import {
@@ -47,6 +51,7 @@ const Reports = () => {
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
+  const [failedSources, setFailedSources] = useState([]);
 
   const titles = {
     stock: '📦 Stock Report',
@@ -132,24 +137,34 @@ const Reports = () => {
         return q;
       };
 
-      const safeFetch = async (fn, fallback = []) => {
+      const getExpensesQuery = () => {
+        let q = supabase.from('shop_expenses').select('*').order('expense_date', { ascending: false }).order('created_at', { ascending: false });
+        if (user?.role !== 'superadmin' && user?.branch_id) {
+          q = q.eq('branch_id', user.branch_id);
+        }
+        return q;
+      };
+
+      const failed = [];
+      const safeFetch = async (label, fn, fallback = []) => {
         try {
           return await fn();
         } catch (e) {
-          console.warn('Data fetch warning:', e);
+          console.warn(`Failed to load ${label}:`, e);
+          failed.push(label);
           return fallback;
         }
       };
 
       const [bData, pData, dRes, purData, expRes, brRes, exData, credData] = await Promise.all([
-        safeFetch(() => fetchAllFromSupabase(getBillsQuery)),
-        safeFetch(() => fetchAllFromSupabase(getProductsQuery)),
-        safeFetch(async () => { const { data } = await supabase.from('dealers').select('*'); return data || []; }),
-        safeFetch(() => fetchAllFromSupabase(getPurchasesQuery)),
-        safeFetch(() => db.getExpenses('all')),
-        safeFetch(async () => { const { data } = await supabase.from('branches').select('*'); return data || []; }),
-        safeFetch(() => fetchAllFromSupabase(getExchangesQuery)),
-        safeFetch(() => fetchAllFromSupabase(getCreditsQuery))
+        safeFetch('bills', () => fetchAllFromSupabase(getBillsQuery)),
+        safeFetch('products', () => fetchAllFromSupabase(getProductsQuery)),
+        safeFetch('dealers', () => fetchAllFromSupabase(() => supabase.from('dealers').select('*').order('id'))),
+        safeFetch('purchases', () => fetchAllFromSupabase(getPurchasesQuery)),
+        safeFetch('expenses', () => fetchAllFromSupabase(getExpensesQuery)),
+        safeFetch('branches', () => fetchAllFromSupabase(() => supabase.from('branches').select('*').order('id'))),
+        safeFetch('exchanges', () => fetchAllFromSupabase(getExchangesQuery)),
+        safeFetch('credit notes', () => fetchAllFromSupabase(getCreditsQuery))
       ]);
 
       const fetchedProducts = pData || [];
@@ -209,6 +224,7 @@ const Reports = () => {
         }
       });
 
+      setFailedSources(failed);
       setBills(bData || []);
       setProducts(allProducts);
       setDealers(Array.isArray(dRes) ? dRes : (dRes?.data || []));
@@ -228,73 +244,6 @@ const Reports = () => {
   useEffect(() => {
     loadAllData();
   }, [user]);
-
-  const resolveBillPaymentBreakdown = (bill) => {
-    const pm = (bill.payment_method || '').toLowerCase();
-    const totalAmt = Number(bill.total_amount || 0);
-    const itemsSum = (bill.bill_items || []).reduce((s, bi) => s + (Number(bi.price_at_sale || 0) * Number(bi.quantity || 1)), 0);
-
-    let creditAmt = 0;
-    const credMatch = (bill.payment_method || '').match(/Credit\s*(?:Note)?\s*:\s*₹?([\d.]+)/i) || 
-                      (bill.payment_method || '').match(/Store Credit\s*\(\s*₹?([\d.]+)\s*\)/i);
-    if (credMatch) {
-      creditAmt = parseFloat(credMatch[1]) || 0;
-    } else if (pm.includes('store credit') || pm.includes('credit note')) {
-      if (!pm.includes('cash') && !pm.includes('upi') && !pm.includes('gpay') && !pm.includes('split')) {
-        creditAmt = totalAmt > 0 ? totalAmt : itemsSum;
-      }
-    }
-
-    let cashAmt = 0;
-    let upiAmt = 0;
-
-    const sc = Number(bill.split_cash || 0);
-    const su = Number(bill.split_upi || 0);
-
-    if (sc > 0 || su > 0) {
-      cashAmt = sc;
-      upiAmt = su;
-    } else if (pm.includes('split')) {
-      const match = pm.match(/Cash:\s*₹?([\d.]+).*?(?:GPay|UPI):\s*₹?([\d.]+)/i) || (bill.payment_method || '').match(/₹?([\d.]+).*?₹?([\d.]+)/);
-      if (match) {
-        cashAmt = parseFloat(match[1]) || 0;
-        upiAmt = parseFloat(match[2]) || 0;
-      } else {
-        cashAmt = totalAmt / 2;
-        upiAmt = totalAmt / 2;
-      }
-    } else if (pm.includes('upi') || pm.includes('gpay')) {
-      upiAmt = totalAmt;
-    } else if (pm.includes('cash')) {
-      cashAmt = totalAmt;
-    } else if (pm.includes('store credit') || pm.includes('credit note')) {
-      cashAmt = 0;
-      upiAmt = 0;
-    } else {
-      cashAmt = totalAmt;
-    }
-
-    const isStoreCreditOnly = (cashAmt === 0 && upiAmt === 0 && (creditAmt > 0 || pm.includes('store credit') || pm.includes('credit note')));
-
-    return { cashAmt, upiAmt, creditAmt, isStoreCreditOnly };
-  };
-
-  const resolveBillDiscount = (bill) => {
-    const itemsSum = (bill.bill_items || []).reduce(
-      (s, bi) => s + (Number(bi.price_at_sale || 0) * Number(bi.quantity || 1)), 0
-    );
-    const paid = Number(bill.total_amount || 0);
-    const { creditAmt, isStoreCreditOnly } = resolveBillPaymentBreakdown(bill);
-
-    // If the bill was fully settled using an existing Store Credit voucher, it was not discounted
-    if (isStoreCreditOnly) {
-      return 0;
-    }
-
-    // Real discount is: itemsSum - (paid + creditAmt)
-    const discount = itemsSum - (paid + creditAmt);
-    return discount > 0 ? Math.round(discount) : 0;
-  };
 
   const handleOpenEditBill = (bill) => {
     if (!bill) return;
@@ -517,17 +466,6 @@ const Reports = () => {
     return fallback;
   };
 
-  // Local Date Helper (matches YYYY-MM-DD input filters in Indian Standard Time)
-  const getLocalDateStr = (itemDateStr) => {
-    if (!itemDateStr) return '';
-    const d = new Date(itemDateStr);
-    if (isNaN(d.getTime())) return '';
-    const year = d.getFullYear();
-    const month = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
-  };
-
   // Filter Helper
   const filterByBranchAndDate = (itemDateStr, branchId) => {
     if (selectedBranch !== 'all' && branchId !== selectedBranch) return false;
@@ -543,6 +481,20 @@ const Reports = () => {
     const q = searchQuery.toLowerCase();
     return textArray.some(t => t && String(t).toLowerCase().includes(q));
   };
+
+  // Deleted products are kept for sales and purchase history but are no longer stock
+  const activeProducts = products.filter(p => p.is_active !== false);
+
+  const isSearching = searchQuery.trim() !== '';
+
+  // Every exchange/return settled once on its overall balance (it is saved as several rows)
+  const exchangeSettlements = useMemo(() => {
+    const productMap = {};
+    products.forEach(p => { productMap[p.id] = p; });
+    return buildExchangeSettlements(exchanges, bills, productMap);
+  }, [exchanges, bills, products]);
+
+  const getCostOn = buildCostLookup(purchases, productLookupMap, getLocalDateStr);
 
   // Enhanced Excel (.xlsx) and CSV Export Logic
   const exportReport = (format = 'xlsx') => {
@@ -629,10 +581,13 @@ const Reports = () => {
       sheetName = 'Cash Drawer & Payments';
       headers = ["Category / Component", "Details / Count", "Amount (₹)"];
       const pData = getFilteredPaymentStats();
-      dataRows.push(["Net Cash in Drawer (Shop Box)", "Physical cash in counter box", pData.netCashInDrawer]);
-      dataRows.push(["Net Bank UPI", "Direct to bank account balance", pData.netUpiInBank]);
+      dataRows.push(isSearching
+        ? ["Net Cash (matching records only)", "Not a drawer balance: a search is active", pData.netCashInDrawer]
+        : ["Net Cash in Drawer (Shop Box)", "Physical cash in counter box", pData.netCashInDrawer]);
+      dataRows.push(["Net Bank UPI", "UPI received less UPI expenses in this period", pData.netUpiInBank]);
       dataRows.push(["Total Liquid Balance", "Drawer Cash + Bank UPI combined", pData.netCashInDrawer + pData.netUpiInBank]);
       dataRows.push(["---", "---", "---"]);
+      if (pData.showOpening) dataRows.push(["Opening Cash", `Drawer cash before ${fromDate}`, pData.openingCash]);
       dataRows.push(["POS Cash Sales", `${pData.cashCount} cash sales`, pData.salesCash]);
       dataRows.push(["POS UPI Sales", `${pData.upiCount} UPI sales`, pData.salesUpi]);
       dataRows.push(["Exchange Cash Inflow", "Extra paid by customer in cash", pData.exchangeCashIn]);
@@ -685,7 +640,7 @@ const Reports = () => {
       sheetName = 'All Transactions';
       headers = ["Date & Time", "Type", "Reference ID", "Party / Description", "Payment Mode", "Gross Amount (₹)", "Discount (₹)", "Final Amount (₹)"];
       getFilteredTransactions().forEach(t => {
-        dataRows.push([t.dateStr, t.type, t.ref, t.party, t.mode, t.grossAmount, t.discount, t.amount]);
+        dataRows.push([t.dateStr, t.type, t.ref, t.party, t.mode, t.grossIsPositive ? t.grossAmount : -t.grossAmount, t.discount, t.isPositive ? t.amount : -t.amount]);
       });
     }
 
@@ -724,7 +679,7 @@ const Reports = () => {
 
   // 1. Stock Report
   const getFilteredStock = () => {
-    return products.filter(p => {
+    return activeProducts.filter(p => {
       if (!filterByBranchAndDate(p.created_at, p.branch_id)) return false;
       const qty = Number(p.quantity || 0);
       if (stockStatusFilter === 'in_stock' && qty <= 0) return false;
@@ -744,19 +699,19 @@ const Reports = () => {
     bills.forEach(bill => {
       if (!filterByBranchAndDate(bill.created_at, bill.branch_id)) return;
 
-      const billSubtotal = (bill.bill_items || []).reduce((s, bi) => s + (Number(bi.price_at_sale || 0) * Number(bi.quantity || 1)), 0);
-      const billDiscount = resolveBillDiscount(bill);
+      const itemValues = (bill.bill_items || []).map(bi => Number(bi.price_at_sale || 0) * Number(bi.quantity || 1));
+      const discountShares = allocateDiscount(itemValues, resolveBillDiscount(bill));
       const { isStoreCreditOnly, creditAmt } = resolveBillPaymentBreakdown(bill);
 
-      (bill.bill_items || []).forEach(bi => {
+      (bill.bill_items || []).forEach((bi, idx) => {
         const prod = bi.products || {};
         const dealerName = getDealerName(prod.dealer_id, prod.design_number, 'Direct', prod.id, prod.dealer_name);
         const buyDate = prod.created_at ? new Date(prod.created_at).toLocaleDateString('en-IN') : '-';
         const saleDate = bill.created_at ? new Date(bill.created_at).toLocaleDateString('en-IN') : '-';
-        const cost = Number(prod.purchase_price || 0) * Number(bi.quantity || 1);
-        const itemGross = Number(bi.price_at_sale || 0) * Number(bi.quantity || 1);
-        const itemDiscountShare = billSubtotal > 0 ? Math.round((itemGross / billSubtotal) * billDiscount) : 0;
-        const salePrice = itemGross - itemDiscountShare;
+        const cost = getCostOn(bi.product_id, getLocalDateStr(bill.created_at), prod) * Number(bi.quantity || 1);
+        const itemGross = itemValues[idx];
+        const itemDiscountShare = discountShares[idx];
+        const salePrice = round2(itemGross - itemDiscountShare);
         const profit = salePrice - cost;
 
         let displayMode = bill.payment_method || 'Cash';
@@ -797,98 +752,73 @@ const Reports = () => {
   const getFilteredExchangeReport = () => {
     const customerMap = {};
 
-    exchanges.forEach(ex => {
-      if (!filterByBranchAndDate(ex.created_at, ex.branch_id)) return;
+    exchangeSettlements.forEach(settlement => {
+      const { first, rows } = settlement;
+      if (!filterByBranchAndDate(first.created_at, first.branch_id)) return;
 
-      const rawPhone = (ex.customer_phone || '').trim();
-      const rawName = (ex.customer_name || 'Walk-in Customer').trim();
+      const rawPhone = (first.customer_phone || '').trim();
+      const rawName = (first.customer_name || 'Walk-in Customer').trim();
       const key = rawPhone.length >= 7 ? rawPhone : rawName.toLowerCase();
 
       if (!customerMap[key]) {
-        const custCredit = customerCredits.find(c => c.customer_phone && rawPhone.length >= 7 && c.customer_phone.trim() === rawPhone);
+        // The same phone can hold a separate credit balance in each branch
+        const creditBalance = rawPhone.length < 7 ? 0 : customerCredits
+          .filter(c => (c.customer_phone || '').trim() === rawPhone && (selectedBranch === 'all' || c.branch_id === selectedBranch))
+          .reduce((s, c) => s + Number(c.balance || 0), 0);
         customerMap[key] = {
           customerName: rawName,
           customerPhone: rawPhone || '-',
-          lastDate: ex.created_at,
+          lastDate: first.created_at,
           returnedItems: [],
           exchangedItems: [],
           totalReturnedVal: 0,
           totalExchangedVal: 0,
           netAmount: 0,
           paymentModes: new Set(),
-          creditBalance: custCredit ? Number(custCredit.balance || 0) : 0
+          creditBalance
         };
       }
 
       const entry = customerMap[key];
-      if (new Date(ex.created_at) > new Date(entry.lastDate)) {
-        entry.lastDate = ex.created_at;
+      if (new Date(first.created_at) > new Date(entry.lastDate)) {
+        entry.lastDate = first.created_at;
       }
 
-      const origBill = bills.find(b => b.id === ex.original_bill_id);
-      const origItem = origBill ? (origBill.bill_items || []).find(bi => bi.product_id === ex.returned_product_id) : null;
-
-      const returnedProd = ex.returned_product || products.find(p => p.id === ex.returned_product_id) || (origItem?.products || {});
-      const exchangedProd = ex.exchanged_product || products.find(p => p.id === ex.exchanged_product_id) || {};
-
-      const rawPrice = Number(origItem?.price_at_sale || returnedProd.selling_price || ex.returned_price || 0);
-      let retPrice = rawPrice;
-      if (origBill) {
-        const billSub = (origBill.bill_items || []).reduce((s, bi) => s + Number(bi.price_at_sale || 0) * Number(bi.quantity || 1), 0);
-        const billTotal = Number(origBill.total_amount || 0);
-        if (billSub > 0 && billTotal < billSub) {
-          retPrice = Math.round(rawPrice * (billTotal / billSub));
+      rows.forEach(({ ex, origBill, returnedVal, exchangedVal, discount }) => {
+        if (ex.returned_product_id || Number(ex.returned_qty || 0) > 0) {
+          const origItem = (origBill?.bill_items || []).find(bi => bi.product_id === ex.returned_product_id);
+          const returnedProd = ex.returned_product || productLookupMap[ex.returned_product_id] || origItem?.products || {};
+          const design = returnedProd.design_number ? `#${returnedProd.design_number}` : '';
+          const cat = returnedProd.category || 'Returned Item';
+          const size = returnedProd.size ? `(${returnedProd.size})` : '';
+          const reason = ex.return_reason ? ` [Reason: ${ex.return_reason}]` : '';
+          entry.returnedItems.push(`${`${cat} ${size} ${design}`.trim()}${reason}`);
+          entry.totalReturnedVal = round2(entry.totalReturnedVal + returnedVal);
         }
+
+        if (ex.exchanged_product_id || Number(ex.exchanged_qty || 0) > 0) {
+          const direct = ex.exchanged_product || productLookupMap[ex.exchanged_product_id] || {};
+          const unitPrice = exchangedVal / (Number(ex.exchanged_qty) || 1);
+          // If the product is no longer linked, look for one with the same price
+          const exchangedProd = (direct.design_number || direct.category)
+            ? direct
+            : (products.find(p => unitPrice > 0 && Number(p.selling_price || 0) === unitPrice) || direct);
+          const design = exchangedProd.design_number ? `#${exchangedProd.design_number}` : '';
+          const cat = exchangedProd.category || exchangedProd.name || 'Item';
+          const size = exchangedProd.size ? `(${exchangedProd.size})` : '';
+          entry.exchangedItems.push(`${cat} ${size} ${design}${discount > 0 ? ` (Disc: -₹${discount})` : ''}`.trim());
+          entry.totalExchangedVal = round2(entry.totalExchangedVal + exchangedVal - discount);
+        }
+      });
+
+      entry.netAmount = round2(entry.netAmount + settlement.net);
+
+      // Even exchanges took no payment, so show how the original bill was paid
+      let pm = first.payment_method;
+      if (!pm || pm === 'Even Exchange' || (pm === 'Store Credit Note' && settlement.net === 0)) {
+        pm = rows[0].origBill?.payment_method || 'Cash';
       }
-
-      if (ex.returned_product_id) {
-        const retValue = retPrice * (ex.returned_qty || 1);
-        const design = returnedProd.design_number ? `#${returnedProd.design_number}` : '';
-        const cat = returnedProd.category || 'Returned Item';
-        const size = returnedProd.size ? `(${returnedProd.size})` : '';
-        const name = `${cat} ${size} ${design}`.trim();
-        const reason = ex.return_reason ? ` [Reason: ${ex.return_reason}]` : '';
-        entry.returnedItems.push(`${name}${reason}`);
-        entry.totalReturnedVal += retValue;
-      }
-
-      if (ex.exchanged_product_id || Number(ex.exchanged_qty || 0) > 0) {
-        let directExchanged = ex.exchanged_product || products.find(p => p.id === ex.exchanged_product_id) || {};
-
-        // Calculate expected price: direct selling price, or exchanged_price, or mathematically reconstructed from retPrice + net_amount
-        const calcPrice = directExchanged.selling_price
-          ? Number(directExchanged.selling_price)
-          : (ex.exchanged_price ? Number(ex.exchanged_price) : (retPrice > 0 ? Math.max(0, retPrice + Number(ex.net_amount || 0)) : 0));
-
-        // If direct lookup didn't yield a design/category, search products catalog by exact price match fallback
-        const effectiveExchangedProd = (directExchanged.design_number || directExchanged.category)
-          ? directExchanged
-          : (products.find(p => calcPrice > 0 && Number(p.selling_price || 0) === calcPrice) || directExchanged);
-
-        const exDisc = Number(ex.discount || ex.discount_amount || 0) || (() => {
-          const m = (ex.return_reason || '').match(/\[Disc:\s*₹?([\d.]+)\]/i);
-          return m ? parseFloat(m[1]) : 0;
-        })();
-        const exchValue = Math.max(0, (calcPrice * (ex.exchanged_qty || 1)) - exDisc);
-        const designStr = effectiveExchangedProd.design_number ? `#${effectiveExchangedProd.design_number}` : '';
-        const catStr = effectiveExchangedProd.category ? effectiveExchangedProd.category : (effectiveExchangedProd.name || 'Item');
-        const sizeStr = effectiveExchangedProd.size ? `(${effectiveExchangedProd.size})` : '';
-
-        const fullName = `${catStr} ${sizeStr} ${designStr}${exDisc > 0 ? ` (Disc: -₹${exDisc})` : ''}`.trim();
-        entry.exchangedItems.push(`${fullName}`);
-        entry.totalExchangedVal += exchValue;
-      }
-
-      entry.netAmount += Number(ex.net_amount || 0);
-
-      // Determine Payment Mode: fallback to origBill payment method if missing or generic
-      let pm = ex.payment_method;
-      if (!pm || pm === 'Even Exchange' || (pm === 'Store Credit Note' && Number(ex.net_amount || 0) === 0)) {
-        pm = origBill?.payment_method || 'Cash';
-      }
-      if (pm) {
-        entry.paymentModes.add(pm);
-      }
+      entry.paymentModes.add(pm);
     });
 
     return Object.values(customerMap).map(c => ({
@@ -901,164 +831,69 @@ const Reports = () => {
   };
 
   // 3. Payment Report & Real-time Cash Drawer Reconciliation
+  const collectPayments = (inScope) => sumPayments({
+    bills: bills.filter(b =>
+      inScope(b.created_at, b.branch_id) && matchSearch([b.customer_name, b.customer_phone, b.id])),
+    settlements: exchangeSettlements.filter(({ first, rows }) =>
+      inScope(first.created_at, first.branch_id) && matchSearch([first.customer_name, first.customer_phone, ...rows.map(r => r.ex.id)])),
+    expenses: expenses.filter(e =>
+      inScope(e.expense_date || e.created_at, e.branch_id) && matchSearch([e.category, e.description]))
+  });
+
   const getFilteredPaymentStats = () => {
-    let salesCash = 0;
-    let salesUpi = 0;
-    let creditNotesRedeemed = 0;
-    let cashCount = 0;
-    let upiCount = 0;
-    let creditRedeemedCount = 0;
+    const stats = collectPayments(filterByBranchAndDate);
 
-    bills.forEach(b => {
-      if (!filterByBranchAndDate(b.created_at, b.branch_id)) return;
-      if (!matchSearch([b.customer_name, b.customer_phone, b.id])) return;
-
-      const { cashAmt, upiAmt, creditAmt } = resolveBillPaymentBreakdown(b);
-      salesCash += cashAmt;
-      salesUpi += upiAmt;
-      creditNotesRedeemed += creditAmt;
-
-      if (cashAmt > 0) cashCount++;
-      if (upiAmt > 0) upiCount++;
-      if (creditAmt > 0) creditRedeemedCount++;
-    });
-
-    let exchangeCashIn = 0;
-    let exchangeUpiIn = 0;
-    let exchangeCashRefund = 0;
-    let creditNotesIssued = 0;
-
-    exchanges.forEach(ex => {
-      if (!filterByBranchAndDate(ex.created_at, ex.branch_id)) return;
-      if (!matchSearch([ex.customer_name, ex.customer_phone, ex.id])) return;
-
-      const net = Number(ex.net_amount || 0);
-      const discount = Number(ex.discount || ex.discount_amount || 0);
-      const actualNet = net - (net > 0 ? discount : 0);
-      const pm = (ex.payment_method || '').toLowerCase();
-
-      if (actualNet > 0) {
-        // Customer paid extra difference
-        if (pm.includes('cash')) {
-          exchangeCashIn += actualNet;
-          cashCount++;
-        } else if (pm.includes('upi') || pm.includes('gpay')) {
-          exchangeUpiIn += actualNet;
-          upiCount++;
-        } else if (pm.includes('split')) {
-          const match = pm.match(/Cash:\s*₹?([\d.]+).*?(?:GPay|UPI):\s*₹?([\d.]+)/i);
-          let sc = actualNet / 2;
-          let su = actualNet / 2;
-          if (match) {
-            sc = parseFloat(match[1]) || 0;
-            su = parseFloat(match[2]) || 0;
-          }
-          exchangeCashIn += sc;
-          exchangeUpiIn += su;
-          if (sc > 0) cashCount++;
-          if (su > 0) upiCount++;
-        } else {
-          exchangeCashIn += actualNet;
-          cashCount++;
-        }
-      } else if (actualNet < 0) {
-        if (pm.includes('cash refund') || pm.includes('cash_refund')) {
-          exchangeCashRefund += Math.abs(actualNet);
-        } else {
-          creditNotesIssued += Math.abs(actualNet);
-        }
-      }
-    });
-
-    // Expenses & Drawer Float
-    let cashExpenses = 0;
-    let upiExpenses = 0;
-    let floatIn = 0;
-    let floatOut = 0;
-
-    expenses.forEach(e => {
-      const expDate = e.expense_date || e.created_at;
-      if (!filterByBranchAndDate(expDate, e.branch_id)) return;
-      const cat = e.category || '';
-      const amt = Number(e.amount || 0);
-      const isFloatIn = cat === 'Cash In (Home Float)' || cat === 'Cash In (From Home)';
-      const isFloatOut = cat === 'Cash Out (Return to Home)' || cat === 'Cash Out (Home Return)';
-      const pm = (e.payment_method || 'Cash').toLowerCase();
-
-      if (isFloatIn) {
-        floatIn += amt;
-      } else if (isFloatOut) {
-        floatOut += amt;
-      } else {
-        if (pm === 'cash') {
-          cashExpenses += amt;
-        } else if (pm === 'upi') {
-          upiExpenses += amt;
-        } else {
-          cashExpenses += amt;
-        }
-      }
-    });
-
-    const netCashInDrawer = (salesCash + exchangeCashIn + floatIn) - (cashExpenses + floatOut + exchangeCashRefund);
-    const netUpiInBank = (salesUpi + exchangeUpiIn) - upiExpenses;
+    // Cash already in the drawer when the period starts. Skipped while searching, because the
+    // figures then cover matching records only and are not a drawer balance.
+    const showOpening = !!fromDate && !isSearching;
+    const openingCash = showOpening
+      ? collectPayments((dateStr, branchId) =>
+          (selectedBranch === 'all' || branchId === selectedBranch) && !!dateStr && getLocalDateStr(dateStr) < fromDate
+        ).cashMovement
+      : 0;
 
     const modes = [
-      { mode: '💵 Cash (Sales + Exchanges)', count: cashCount, revenue: salesCash + exchangeCashIn },
-      { mode: '📱 UPI (Sales + Exchanges)', count: upiCount, revenue: salesUpi + exchangeUpiIn },
-      ...(creditNotesRedeemed > 0 ? [{ mode: '💳 Store Credit Redeemed (Non-Cash Sales)', count: creditRedeemedCount, revenue: creditNotesRedeemed }] : [])
+      { mode: '💵 Cash (Sales + Exchanges)', count: stats.cashCount, revenue: round2(stats.salesCash + stats.exchangeCashIn) },
+      { mode: '📱 UPI (Sales + Exchanges)', count: stats.upiCount, revenue: round2(stats.salesUpi + stats.exchangeUpiIn) },
+      ...(stats.creditNotesRedeemed > 0 ? [{ mode: '💳 Store Credit Redeemed (Non-Cash Sales)', count: stats.creditRedeemedCount, revenue: stats.creditNotesRedeemed }] : [])
     ].filter(s => s.count > 0 || s.revenue !== 0);
 
-    return {
-      salesCash,
-      salesUpi,
-      creditNotesRedeemed,
-      creditRedeemedCount,
-      exchangeCashIn,
-      exchangeUpiIn,
-      exchangeCashRefund,
-      creditNotesIssued,
-      cashExpenses,
-      upiExpenses,
-      floatIn,
-      floatOut,
-      netCashInDrawer,
-      netUpiInBank,
-      cashCount,
-      upiCount,
-      modes
-    };
+    return { ...stats, showOpening, openingCash, netCashInDrawer: round2(openingCash + stats.cashMovement), modes };
   };
 
   // 4. Branch Wise Report
   const getFilteredBranchStats = () => {
     const map = {};
     branches.forEach(b => {
+      if (selectedBranch !== 'all' && b.id !== selectedBranch) return;
+      if (user?.role !== 'superadmin' && user?.branch_id && b.id !== user.branch_id) return;
       map[b.id] = { name: b.name, revenue: 0, billsCount: 0, stockItems: 0 };
     });
 
     bills.forEach(b => {
       if (!filterByBranchAndDate(b.created_at, b.branch_id)) return;
       if (map[b.branch_id]) {
-        map[b.branch_id].revenue += Number(b.total_amount);
+        map[b.branch_id].revenue += getBillNetSale(b);
         map[b.branch_id].billsCount++;
       }
     });
 
-    exchanges.forEach(ex => {
-      if (!filterByBranchAndDate(ex.created_at, ex.branch_id)) return;
-      if (map[ex.branch_id]) {
-        map[ex.branch_id].revenue += Number(ex.net_amount || 0);
+    exchangeSettlements.forEach(({ first, net }) => {
+      if (!filterByBranchAndDate(first.created_at, first.branch_id)) return;
+      if (map[first.branch_id]) {
+        map[first.branch_id].revenue += net;
       }
     });
 
     products.forEach(p => {
       if (map[p.branch_id]) {
-        map[p.branch_id].stockItems += p.quantity;
+        map[p.branch_id].stockItems += Number(p.quantity || 0);
       }
     });
 
-    return Object.values(map).filter(b => matchSearch([b.name]));
+    return Object.values(map)
+      .map(b => ({ ...b, revenue: round2(b.revenue) }))
+      .filter(b => matchSearch([b.name]));
   };
 
   // 5. Purchase Report
@@ -1095,44 +930,32 @@ const Reports = () => {
       const displayDate = new Date(b.created_at).toLocaleDateString('en-IN');
       if (!dateMap[d]) dateMap[d] = { rawDate: d, date: displayDate, revenue: 0, cogs: 0, expenses: 0 };
 
-      const itemsSum = (b.bill_items || []).reduce((s, bi) => s + (Number(bi.price_at_sale || 0) * bi.quantity), 0);
-      const billDiscount = resolveBillDiscount(b);
-
-      // Sale revenue is true merchandise value delivered minus actual discounts
-      const billRevenue = Math.max(0, itemsSum - billDiscount);
-
-      dateMap[d].revenue += billRevenue;
+      // Value of goods sold minus real discounts, however the bill was paid
+      dateMap[d].revenue += getBillNetSale(b);
 
       (b.bill_items || []).forEach(bi => {
-        const prod = bi.products || products.find(p => p.id === bi.product_id) || {};
-        dateMap[d].cogs += Number(prod.purchase_price || 0) * bi.quantity;
+        dateMap[d].cogs += getCostOn(bi.product_id, d, bi.products) * Number(bi.quantity || 1);
       });
     });
 
-    exchanges.forEach(ex => {
-      if (!filterByBranchAndDate(ex.created_at, ex.branch_id)) return;
-      const d = getLocalDateStr(ex.created_at);
-      const displayDate = new Date(ex.created_at).toLocaleDateString('en-IN');
+    exchangeSettlements.forEach(({ first, rows, net }) => {
+      if (!filterByBranchAndDate(first.created_at, first.branch_id)) return;
+      const d = getLocalDateStr(first.created_at);
+      const displayDate = new Date(first.created_at).toLocaleDateString('en-IN');
       if (!dateMap[d]) dateMap[d] = { rawDate: d, date: displayDate, revenue: 0, cogs: 0, expenses: 0 };
 
-      const netAmt = Number(ex.net_amount || 0);
-      const discount = Number(ex.discount || ex.discount_amount || 0);
-      const effectiveNet = netAmt - (netAmt > 0 ? discount : 0);
+      dateMap[d].revenue += net;
 
-      dateMap[d].revenue += effectiveNet;
-
-      if (ex.returned_product_id && ex.returned_qty > 0) {
-        const returnedProd = ex.returned_product || products.find(p => p.id === ex.returned_product_id);
-        if (returnedProd) {
-          dateMap[d].cogs -= Number(returnedProd.purchase_price || 0) * ex.returned_qty;
+      rows.forEach(({ ex, origBill }) => {
+        // Defective items never go back on the shelf, so their cost stays as a loss
+        if (ex.returned_product_id && ex.returned_qty > 0 && !isDefectiveReturn(ex)) {
+          const soldOn = origBill ? getLocalDateStr(origBill.created_at) : d;
+          dateMap[d].cogs -= getCostOn(ex.returned_product_id, soldOn, ex.returned_product) * ex.returned_qty;
         }
-      }
-      if (ex.exchanged_product_id && ex.exchanged_qty > 0) {
-        const exchangedProd = ex.exchanged_product || products.find(p => p.id === ex.exchanged_product_id);
-        if (exchangedProd) {
-          dateMap[d].cogs += Number(exchangedProd.purchase_price || 0) * ex.exchanged_qty;
+        if (ex.exchanged_product_id && ex.exchanged_qty > 0) {
+          dateMap[d].cogs += getCostOn(ex.exchanged_product_id, d, ex.exchanged_product) * ex.exchanged_qty;
         }
-      }
+      });
     });
 
     expenses.forEach(e => {
@@ -1149,7 +972,10 @@ const Reports = () => {
 
     return Object.values(dateMap).map(item => ({
       ...item,
-      net: item.revenue - item.cogs - item.expenses
+      revenue: round2(item.revenue),
+      cogs: round2(item.cogs),
+      expenses: round2(item.expenses),
+      net: round2(item.revenue - item.cogs - item.expenses)
     })).filter(pl => matchSearch([pl.date]))
       .sort((a, b) => new Date(b.rawDate) - new Date(a.rawDate));
   };
@@ -1157,67 +983,49 @@ const Reports = () => {
   // 7. Product Wise Report
   const getFilteredProductStats = () => {
     const map = {};
-    products.forEach(p => {
-      if (!filterByBranchAndDate(p.created_at, p.branch_id)) return;
-      const cat = p.category || 'Other';
+    const entryFor = (category) => {
+      const cat = category || 'Other';
       if (!map[cat]) map[cat] = { category: cat, sold: 0, revenue: 0, stock: 0 };
-      map[cat].stock += p.quantity;
+      return map[cat];
+    };
+
+    // Stock is what is on the shelf now, so the date range does not apply to it
+    products.forEach(p => {
+      if (selectedBranch !== 'all' && p.branch_id !== selectedBranch) return;
+      entryFor(p.category).stock += Number(p.quantity || 0);
     });
 
     bills.forEach(b => {
       if (!filterByBranchAndDate(b.created_at, b.branch_id)) return;
-      const billSubtotal = (b.bill_items || []).reduce((s, bi) => s + (Number(bi.price_at_sale || 0) * bi.quantity), 0);
-      const billDiscount = resolveBillDiscount(b);
-      (b.bill_items || []).forEach(bi => {
-        const prod = bi.products || {};
-        const cat = prod.category || 'Other';
-        if (!map[cat]) map[cat] = { category: cat, sold: 0, revenue: 0, stock: 0 };
-        map[cat].sold += bi.quantity;
-        const itemGross = Number(bi.price_at_sale || 0) * bi.quantity;
-        const itemDiscountShare = billSubtotal > 0 ? Math.round((itemGross / billSubtotal) * billDiscount) : 0;
-        map[cat].revenue += itemGross - itemDiscountShare;
+      const items = b.bill_items || [];
+      const values = items.map(bi => Number(bi.price_at_sale || 0) * Number(bi.quantity || 1));
+      const discountShares = allocateDiscount(values, resolveBillDiscount(b));
+      items.forEach((bi, idx) => {
+        const entry = entryFor(bi.products?.category);
+        entry.sold += Number(bi.quantity || 1);
+        entry.revenue += values[idx] - discountShares[idx];
       });
     });
 
-    exchanges.forEach(ex => {
-      if (!filterByBranchAndDate(ex.created_at, ex.branch_id)) return;
-
-      if (ex.returned_product_id && ex.returned_qty > 0) {
-        const origBill = bills.find(b => b.id === ex.original_bill_id);
-        const origItem = origBill ? (origBill.bill_items || []).find(bi => bi.product_id === ex.returned_product_id) : null;
-        const returnedProd = products.find(p => p.id === ex.returned_product_id) || (origItem?.products || {});
-
-        if (returnedProd && returnedProd.category) {
-          const cat = returnedProd.category || 'Other';
-          if (!map[cat]) map[cat] = { category: cat, sold: 0, revenue: 0, stock: 0 };
-
-          const priceAtSale = origItem ? Number(origItem.price_at_sale) : Number(returnedProd.selling_price || 0);
-          const billSubtotal = origBill ? (origBill.bill_items || []).reduce((s, bi) => s + (Number(bi.price_at_sale || 0) * bi.quantity), 0) : 0;
-          const billDiscount = origBill ? resolveBillDiscount(origBill) : 0;
-
-          const itemGross = priceAtSale * ex.returned_qty;
-          const itemDiscountShare = (billSubtotal > 0 && billDiscount > 0) ? Math.round((itemGross / billSubtotal) * billDiscount) : 0;
-          const netReturnVal = itemGross - itemDiscountShare;
-
-          map[cat].sold -= ex.returned_qty;
-          map[cat].revenue -= netReturnVal;
+    exchangeSettlements.forEach(({ first, rows }) => {
+      if (!filterByBranchAndDate(first.created_at, first.branch_id)) return;
+      rows.forEach(({ ex, returnedVal, exchangedVal, discount }) => {
+        if (Number(ex.returned_qty || 0) > 0) {
+          const entry = entryFor((ex.returned_product || productLookupMap[ex.returned_product_id])?.category);
+          entry.sold -= Number(ex.returned_qty);
+          entry.revenue -= returnedVal;
         }
-      }
-
-      if (ex.exchanged_product_id && ex.exchanged_qty > 0) {
-        const exchangedProd = products.find(p => p.id === ex.exchanged_product_id);
-        if (exchangedProd) {
-          const cat = exchangedProd.category || 'Other';
-          if (!map[cat]) map[cat] = { category: cat, sold: 0, revenue: 0, stock: 0 };
-
-          const saleVal = (Number(exchangedProd.selling_price || 0) * ex.exchanged_qty) - Number(ex.discount || 0);
-          map[cat].sold += ex.exchanged_qty;
-          map[cat].revenue += saleVal;
+        if (Number(ex.exchanged_qty || 0) > 0) {
+          const entry = entryFor((ex.exchanged_product || productLookupMap[ex.exchanged_product_id])?.category);
+          entry.sold += Number(ex.exchanged_qty);
+          entry.revenue += exchangedVal - discount;
         }
-      }
+      });
     });
 
-    return Object.values(map).filter(ps => matchSearch([ps.category]));
+    return Object.values(map)
+      .map(ps => ({ ...ps, revenue: round2(ps.revenue) }))
+      .filter(ps => matchSearch([ps.category]));
   };
 
   // 8. All Transactions Report
@@ -1226,9 +1034,7 @@ const Reports = () => {
     bills.forEach(b => {
       if (!filterByBranchAndDate(b.created_at, b.branch_id)) return;
       if (matchSearch([b.id, b.customer_name, b.customer_phone, 'Sale'])) {
-        const grossAmount = (b.bill_items || []).reduce(
-          (s, bi) => s + (Number(bi.price_at_sale || 0) * bi.quantity), 0
-        );
+        const grossAmount = getBillSubtotal(b);
         const discount = resolveBillDiscount(b);
         const { creditAmt, isStoreCreditOnly } = resolveBillPaymentBreakdown(b);
         let modeLabel = b.payment_method || 'Cash';
@@ -1237,7 +1043,6 @@ const Reports = () => {
         } else if (creditAmt > 0 && !modeLabel.toLowerCase().includes('credit note')) {
           modeLabel = `${modeLabel} + 💳 Credit Note (₹${creditAmt})`;
         }
-        const effectiveBillAmount = isStoreCreditOnly ? Math.max(0, grossAmount - discount) : Number(b.total_amount);
 
         list.push({
           id: `bill-${b.id}`,
@@ -1249,50 +1054,52 @@ const Reports = () => {
           mode: modeLabel,
           grossAmount,
           discount,
-          amount: effectiveBillAmount,
+          amount: getBillNetSale(b), // includes any part paid by store credit (see mode)
           isPositive: true,
+          grossIsPositive: true,
           isStoreCredit: isStoreCreditOnly,
           bill: b
         });
       }
     });
 
-    exchanges.forEach(ex => {
-      if (!filterByBranchAndDate(ex.created_at, ex.branch_id)) return;
+    exchangeSettlements.forEach(({ first, rows, discount, grossNet, net, creditIssued }) => {
+      if (!filterByBranchAndDate(first.created_at, first.branch_id)) return;
 
-      const returnedProd = products.find(p => p.id === ex.returned_product_id) || {};
-      const exchangedProd = products.find(p => p.id === ex.exchanged_product_id) || {};
-
+      const searchTerms = [];
       const descParts = [];
-      if (ex.returned_product_id) {
-        descParts.push(`Ret: ${returnedProd.category || 'Item'} (${returnedProd.size || ''})`);
-      }
-      if (ex.exchanged_product_id) {
-        descParts.push(`Exch: ${exchangedProd.category || 'Item'} (${exchangedProd.size || ''})`);
-      }
-      const desc = descParts.join(' | ') || 'Return/Exchange';
-      const customer = ex.customer_phone ? `${ex.customer_name || 'Customer'} (${ex.customer_phone})` : (ex.customer_name || 'Customer');
-      const party = `${customer} - ${desc}`;
+      rows.forEach(({ ex }) => {
+        const returnedProd = ex.returned_product || productLookupMap[ex.returned_product_id] || {};
+        const exchangedProd = ex.exchanged_product || productLookupMap[ex.exchanged_product_id] || {};
+        if (ex.returned_product_id) descParts.push(`Ret: ${returnedProd.category || 'Item'} (${returnedProd.size || ''})`);
+        if (ex.exchanged_product_id) descParts.push(`Exch: ${exchangedProd.category || 'Item'} (${exchangedProd.size || ''})`);
+        searchTerms.push(ex.id, returnedProd.category, exchangedProd.category);
+      });
+      const customer = first.customer_phone ? `${first.customer_name || 'Customer'} (${first.customer_phone})` : (first.customer_name || 'Customer');
+      const party = `${customer} - ${descParts.join(' | ') || 'Return/Exchange'}`;
 
-      const netAmt = Number(ex.net_amount || 0);
-      const discount = Number(ex.discount_amount || 0);
-      const grossAmt = Math.abs(netAmt) + discount;
-      const isStoreCreditReturn = netAmt < 0 && !(ex.payment_mode || '').toLowerCase().includes('cash refund');
+      const isExchange = rows.some(({ ex }) => ex.exchanged_product_id || Number(ex.exchanged_qty || 0) > 0);
+      const isStoreCredit = creditIssued > 0;
+      const type = isExchange ? '🔄 Exchange' : (isStoreCredit ? '🎟️ Return (Store Credit)' : '↩️ Return');
+      const mode = isStoreCredit
+        ? '🎟️ Store Credit Note Issued'
+        : (net === 0 ? 'Even Exchange (No Payment)' : (first.payment_method || 'Cash'));
 
-      if (matchSearch([ex.bill_number, ex.customer_name, ex.customer_phone, ex.action_type, 'Exchange', 'Return', returnedProd.category, exchangedProd.category])) {
+      if (matchSearch([first.customer_name, first.customer_phone, 'Exchange', 'Return', ...searchTerms])) {
         list.push({
-          id: `ex-${ex.id}`,
-          dateStr: new Date(ex.created_at).toLocaleString('en-IN'),
-          rawDate: new Date(ex.created_at),
-          type: ex.action_type === 'exchange' ? '🔄 Exchange' : (isStoreCreditReturn ? '🎟️ Return (Store Credit)' : '↩️ Return (Refund)'),
-          ref: ex.bill_number || `EX-#${ex.id}`,
+          id: `ex-${first.id}`,
+          dateStr: new Date(first.created_at).toLocaleString('en-IN'),
+          rawDate: new Date(first.created_at),
+          type,
+          ref: `EX-${String(first.id).slice(0, 8).toUpperCase()}`,
           party,
-          mode: isStoreCreditReturn ? '🎟️ Store Credit Note Issued' : (ex.payment_mode || 'Cash/UPI'),
-          grossAmount: grossAmt,
+          mode,
+          grossAmount: Math.abs(grossNet),
+          grossIsPositive: grossNet >= 0,
           discount,
-          amount: Math.abs(netAmt),
-          isPositive: netAmt >= 0,
-          isStoreCredit: isStoreCreditReturn
+          amount: Math.abs(net),
+          isPositive: net >= 0,
+          isStoreCredit
         });
       }
     });
@@ -1315,7 +1122,8 @@ const Reports = () => {
           grossAmount: Number(e.amount),
           discount: 0,
           amount: Number(e.amount),
-          isPositive: isFloatIn
+          isPositive: isFloatIn,
+          grossIsPositive: isFloatIn
         });
       }
     });
@@ -1420,28 +1228,28 @@ const Reports = () => {
               style={{ padding: '6px 12px', fontSize: '12px' }}
               onClick={() => setStockStatusFilter('all')}
             >
-              All Items ({products.length})
+              All Items ({activeProducts.length})
             </button>
             <button
               className={`btn ${stockStatusFilter === 'in_stock' ? 'btn-primary' : 'btn-secondary'}`}
               style={{ padding: '6px 12px', fontSize: '12px' }}
               onClick={() => setStockStatusFilter('in_stock')}
             >
-              ✅ In Stock ({products.filter(p => Number(p.quantity) > 0).length})
+              ✅ In Stock ({activeProducts.filter(p => Number(p.quantity) > 0).length})
             </button>
             <button
               className={`btn ${stockStatusFilter === 'low_stock' ? 'btn-primary' : 'btn-secondary'}`}
               style={{ padding: '6px 12px', fontSize: '12px', background: stockStatusFilter === 'low_stock' ? '#f59e0b' : '', color: stockStatusFilter === 'low_stock' ? '#fff' : '', borderColor: stockStatusFilter === 'low_stock' ? '#f59e0b' : '' }}
               onClick={() => setStockStatusFilter('low_stock')}
             >
-              ⚠️ Low Stock ({products.filter(p => Number(p.quantity) > 0 && Number(p.quantity) <= 5).length})
+              ⚠️ Low Stock ({activeProducts.filter(p => Number(p.quantity) > 0 && Number(p.quantity) <= 5).length})
             </button>
             <button
               className={`btn ${stockStatusFilter === 'out_of_stock' ? 'btn-primary' : 'btn-secondary'}`}
               style={{ padding: '6px 12px', fontSize: '12px', background: stockStatusFilter === 'out_of_stock' ? 'var(--danger)' : '', color: stockStatusFilter === 'out_of_stock' ? '#fff' : '', borderColor: stockStatusFilter === 'out_of_stock' ? 'var(--danger)' : '' }}
               onClick={() => setStockStatusFilter('out_of_stock')}
             >
-              ❌ Out of Stock ({products.filter(p => Number(p.quantity) <= 0).length})
+              ❌ Out of Stock ({activeProducts.filter(p => Number(p.quantity) <= 0).length})
             </button>
           </div>
 
@@ -1522,17 +1330,22 @@ const Reports = () => {
       let totalSalesCash = 0;
       let totalSalesUpi = 0;
       let totalSalesCredit = 0;
-      const seenBillIds = new Set();
-
+      // A search can match only some items of a bill, so count that share of the bill's payment
+      const matchedByBill = new Map();
       data.forEach(item => {
-        if (item.bill && !seenBillIds.has(item.bill.id)) {
-          seenBillIds.add(item.bill.id);
-          const { cashAmt, upiAmt, creditAmt } = resolveBillPaymentBreakdown(item.bill);
-          totalSalesCash += cashAmt;
-          totalSalesUpi += upiAmt;
-          totalSalesCredit += creditAmt;
-        }
+        matchedByBill.set(item.bill, (matchedByBill.get(item.bill) || 0) + item.salePrice);
       });
+      matchedByBill.forEach((matchedValue, bill) => {
+        const billValue = getBillNetSale(bill);
+        const share = billValue > 0 ? Math.min(1, matchedValue / billValue) : 0;
+        const { cashAmt, upiAmt, creditAmt } = resolveBillPaymentBreakdown(bill);
+        totalSalesCash += cashAmt * share;
+        totalSalesUpi += upiAmt * share;
+        totalSalesCredit += creditAmt * share;
+      });
+      totalSalesCash = round2(totalSalesCash);
+      totalSalesUpi = round2(totalSalesUpi);
+      totalSalesCredit = round2(totalSalesCredit);
       const totalLiquidSales = totalSalesCash + totalSalesUpi;
 
       return (
@@ -1788,12 +1601,14 @@ const Reports = () => {
           {/* Key Liquid Balances */}
           <div className="stat-grid" style={{ marginBottom: '20px' }}>
             <div className="stat-card" style={{ borderLeft: '4px solid #16a34a' }}>
-              <div className="label">💵 Net Cash in Shop Box (Drawer)</div>
+              <div className="label">{isSearching ? '💵 Net Cash (Matching Records)' : '💵 Net Cash in Shop Box (Drawer)'}</div>
               <div className="value" style={{ color: data.netCashInDrawer >= 0 ? '#15803d' : '#dc2626' }}>
                 ₹{data.netCashInDrawer.toLocaleString('en-IN')}
               </div>
               <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '4px' }}>
-                Expected physical cash in drawer
+                {isSearching
+                  ? 'Search active: not a drawer balance'
+                  : (data.showOpening ? `Includes ₹${data.openingCash.toLocaleString('en-IN')} opening cash` : 'Expected physical cash in drawer')}
               </div>
             </div>
 
@@ -1847,6 +1662,12 @@ const Reports = () => {
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '14px', fontSize: '13px' }}>
               <div style={{ background: '#FFFFFF', padding: '12px', borderRadius: '8px', border: '1px solid #E2E8F0' }}>
                 <div style={{ fontWeight: 600, color: '#16A34A', marginBottom: '6px' }}>🟢 Total Cash Inflows</div>
+                {data.showOpening && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '4px' }}>
+                    <span>Opening Cash (before {fromDate}):</span>
+                    <strong>₹{data.openingCash.toLocaleString('en-IN')}</strong>
+                  </div>
+                )}
                 <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '4px' }}>
                   <span>POS Cash Sales:</span>
                   <strong>+ ₹{data.salesCash.toLocaleString('en-IN')}</strong>
@@ -1878,17 +1699,17 @@ const Reports = () => {
               </div>
 
               <div style={{ background: '#ECFDF5', padding: '12px', borderRadius: '8px', border: '1px solid #A7F3D0', display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
-                <div style={{ fontSize: '12px', fontWeight: 600, color: '#065F46', textTransform: 'uppercase' }}>Exact Cash in Counter Drawer</div>
+                <div style={{ fontSize: '12px', fontWeight: 600, color: '#065F46', textTransform: 'uppercase' }}>{isSearching ? 'Net Cash of Matching Records' : 'Exact Cash in Counter Drawer'}</div>
                 <div style={{ fontSize: '24px', fontWeight: 800, color: data.netCashInDrawer >= 0 ? '#047857' : '#DC2626', marginTop: '4px' }}>
                   ₹{data.netCashInDrawer.toLocaleString('en-IN')}
                 </div>
                 <div style={{ fontSize: '11px', color: '#047857', marginTop: '2px' }}>
-                  Count your physical notes & coins to match this amount
+                  {isSearching ? 'Clear the search to see the drawer balance' : 'Count your physical notes & coins to match this amount'}
                 </div>
               </div>
             </div>
 
-            {data.creditNotesRedeemed > 0 && (
+            {data.creditNotesRedeemed > 0 && !isSearching && (
               <div style={{ marginTop: '12px', padding: '10px 14px', background: '#EFF6FF', border: '1px solid #BFDBFE', borderRadius: '8px', fontSize: '12px', color: '#1E40AF' }}>
                 💡 <strong>₹{data.creditNotesRedeemed.toLocaleString('en-IN')}</strong> of sales was settled using customer Store Credit vouchers. Because store credit vouchers bring no new physical cash into the shop counter, they are cleanly separated to ensure your drawer cash tally of <strong>₹{data.netCashInDrawer.toLocaleString('en-IN')}</strong> matches the physical bills in your cash drawer 100%.
               </div>
@@ -2058,7 +1879,7 @@ const Reports = () => {
                     </span>
                   </td>
                   <td style={{ color: 'var(--text-muted)', fontSize: '13px' }}>
-                    {t.isPositive ? `₹${t.grossAmount.toLocaleString('en-IN')}` : `- ₹${t.grossAmount.toLocaleString('en-IN')}`}
+                    {t.grossIsPositive ? `₹${t.grossAmount.toLocaleString('en-IN')}` : `- ₹${t.grossAmount.toLocaleString('en-IN')}`}
                   </td>
                   <td style={{ color: t.discount > 0 ? 'var(--danger)' : 'var(--text-muted)', fontWeight: 600, fontSize: '13px' }}>
                     {t.discount > 0 ? `- ₹${t.discount.toLocaleString('en-IN')}` : '—'}
@@ -2068,7 +1889,7 @@ const Reports = () => {
                     fontSize: '14px',
                     color: t.isStoreCredit ? '#856404' : (t.isPositive ? 'var(--success)' : 'var(--danger)')
                   }}>
-                    {t.isStoreCredit ? '💳 ' : (t.isPositive ? '+ ' : '- ')}₹{t.amount.toLocaleString('en-IN')}
+                    {t.isStoreCredit ? '💳 ' : ''}{t.isPositive ? '+ ' : '- '}₹{t.amount.toLocaleString('en-IN')}
                   </td>
                   <td className="no-print">
                     {t.bill && (
@@ -2206,6 +2027,11 @@ const Reports = () => {
         </div>
 
         {/* Dynamic Table & Chart Content */}
+        {!loading && failedSources.length > 0 && (
+          <div className="alert alert-danger" style={{ display: 'block', marginBottom: '16px' }}>
+            Could not load: {failedSources.join(', ')}. The totals below are incomplete. Please refresh the page.
+          </div>
+        )}
         {renderActiveReportTable()}
       </div>
 

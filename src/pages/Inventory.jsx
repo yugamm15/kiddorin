@@ -137,8 +137,8 @@ const Inventory = () => {
   };
 
   const handleDeleteEntireProduct = async () => {
-    if (window.confirm(`Are you sure you want to permanently delete ALL stock of "${deleteProductItem.design_number}"?`)) {
-      const toastId = toast.loading('Deleting entire product permanently... Please wait ⏳');
+    if (window.confirm(`Delete "${deleteProductItem.design_number}" and remove ALL its stock from inventory? Its sales and purchase history will stay in the reports.`)) {
+      const toastId = toast.loading('Deleting product... Please wait ⏳');
       try {
         await db.deleteProduct(deleteProductItem.id);
         toast.success('Entire item deleted successfully!', { id: toastId });
@@ -398,7 +398,7 @@ const Inventory = () => {
                 placeholder={`Enter quantity (1 to ${deleteProductItem.quantity})`} 
               />
               <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-                Entering {deleteProductItem.quantity} will completely remove this item from inventory.
+                Entering {deleteProductItem.quantity} will completely remove this item from inventory. Its purchase history stays in the reports.
               </span>
             </div>
             
@@ -416,7 +416,7 @@ const Inventory = () => {
                 onClick={handleDeleteEntireProduct} 
                 style={{ background: 'none', border: 'none', color: '#dc2626', fontSize: '12px', textDecoration: 'underline', cursor: 'pointer', fontWeight: '600' }}
               >
-                ⚠ Delete Entire Product Permanently
+                ⚠ Delete Entire Product
               </button>
             </div>
           </div>
